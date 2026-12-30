@@ -1,0 +1,240 @@
+name: Tanga Retro Hub APK and AAB Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'release/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build, Test, and Diagnose APK & AAB
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v5
+
+      - name: Install Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Record build diagnostics
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          echo "Branch: $GITHUB_REF_NAME" > diagnostics/build-info.txt
+          echo "Commit: $(git rev-parse HEAD)" >> diagnostics/build-info.txt
+          flutter --version > diagnostics/flutter-version.txt
+          grep '^version:' pubspec.yaml > diagnostics/app-version.txt
+
+      - name: Generate Android platform shell
+        run: flutter create --platforms=android --org com.tangaplay --project-name canyon_strike .
+
+      - name: Remove generated default widget test
+        shell: bash
+        run: |
+          if [ -f test/widget_test.dart ] && grep -q 'MyApp' test/widget_test.dart; then
+            rm test/widget_test.dart
+            echo "Removed obsolete generated widget test"
+          fi
+
+      - name: Prepare optional Google Play upload keystore
+        shell: bash
+        env:
+          TAMGA_KEYSTORE_BASE64: ${{ secrets.TAMGA_KEYSTORE_BASE64 }}
+          TAMGA_UPLOAD_KEYSTORE_BASE64: ${{ secrets.TAMGA_UPLOAD_KEYSTORE_BASE64 }}
+          TAMGA_KEYSTORE_PASSWORD: ${{ secrets.TAMGA_KEYSTORE_PASSWORD }}
+          TAMGA_KEY_ALIAS: ${{ secrets.TAMGA_KEY_ALIAS }}
+          TAMGA_KEY_PASSWORD: ${{ secrets.TAMGA_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_B64="${TAMGA_KEYSTORE_BASE64:-${TAMGA_UPLOAD_KEYSTORE_BASE64:-}}"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "${TAMGA_KEYSTORE_PASSWORD:-}" ] && [ -n "${TAMGA_KEY_ALIAS:-}" ] && [ -n "${TAMGA_KEY_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > /tmp/tamga-upload.jks
+            echo "TAMGA_KEYSTORE_PATH=/tmp/tamga-upload.jks" >> "$GITHUB_ENV"
+            echo "TAMGA_KEYSTORE_PASSWORD=$TAMGA_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "TAMGA_KEY_ALIAS=$TAMGA_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "TAMGA_KEY_PASSWORD=$TAMGA_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Permanent release keystore decoded for signing."
+          else
+            echo "Release keystore secrets not configured; proceeding with debug signing fallback."
+          fi
+
+      - name: Configure Tanga Retro Hub Android project
+        shell: bash
+        run: |
+          if [ ! -f tools/configure_android.py ]; then
+            echo "ERROR: tools/configure_android.py is missing"
+            exit 1
+          fi
+          python3 tools/configure_android.py
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Flutter test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d test ] && find test -type f -name '*_test.dart' | grep -q .; then
+            flutter test
+          else
+            echo "No Flutter tests found. Skipping."
+          fi
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Build Google Play Android App Bundle
+        run: flutter build appbundle --release
+
+      - name: Verify APK, AAB, and 16 KiB ELF page alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics release
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
+          test -f "$APK"
+          test -f "$AAB"
+          test -n "$AAPT"
+
+          "$AAPT" dump badging "$APK" > diagnostics/badging.txt
+          "$AAPT" dump xmltree "$APK" AndroidManifest.xml > diagnostics/manifest.txt
+          unzip -l "$APK" > diagnostics/apk-files.txt
+          unzip -Z1 "$APK" > diagnostics/apk-resource-paths.txt
+
+          require_line() {
+            if ! grep -Fq "$1" "$2"; then
+              echo "ERROR: expected '$1' in $2"
+              exit 1
+            fi
+          }
+
+          require_line "package: name='com.tangaplay.canyonstrike'" diagnostics/badging.txt
+          require_line "application-label:'Tanga Retro Hub'" diagnostics/badging.txt
+          require_line "launchable-activity:" diagnostics/badging.txt
+          require_line "application-icon-" diagnostics/badging.txt
+          require_line "uses-permission: name='android.permission.INTERNET'" diagnostics/badging.txt
+
+          application_line=$(grep -F "application: label='Tanga Retro Hub' " diagnostics/badging.txt)
+          icon_path=$(sed -nE "s/.* icon='([^']+)'.*/\1/p" <<< "$application_line")
+          test -n "$icon_path"
+          grep -Fxq "$icon_path" diagnostics/apk-resource-paths.txt
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name zipalign -type f | sort -V | tail -1)
+          test -n "$APKSIGNER"
+          test -n "$ZIPALIGN"
+
+          "$APKSIGNER" verify --verbose "$APK"
+          "$APKSIGNER" verify --print-certs "$APK" > diagnostics/signing-certificate.txt
+          "$ZIPALIGN" -c -P 16 4 "$APK"
+
+          unzip -Z1 "$APK" | grep -Eq '^lib/arm64-v8a/[^/]+\.so$'
+          READELF=$(find "$ANDROID_HOME" -type f -name llvm-readelf | sort -V | tail -1)
+          if [ -z "$READELF" ]; then
+            READELF=$(command -v readelf || true)
+          fi
+          if [ -n "$READELF" ]; then
+            python3 - "$APK" "$READELF" > diagnostics/arm64-elf-page-alignment.txt <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from zipfile import ZipFile
+
+          apk, readelf = sys.argv[1:]
+          errors = []
+          with ZipFile(apk) as archive, tempfile.TemporaryDirectory() as temp_dir:
+              libraries = [
+                  name
+                  for name in archive.namelist()
+                  if name.startswith("lib/arm64-v8a/") and name.endswith(".so")
+              ]
+              if not libraries:
+                  raise SystemExit("No arm64-v8a shared libraries found")
+              for index, name in enumerate(libraries):
+                  path = Path(temp_dir) / f"{index}.so"
+                  path.write_bytes(archive.read(name))
+                  output = subprocess.run(
+                      [readelf, "-lW", str(path)],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  ).stdout
+                  alignments = [
+                      int(line.split()[-1], 16)
+                      for line in output.splitlines()
+                      if re.match(r"\s*LOAD\s", line)
+                  ]
+                  if not alignments:
+                      errors.append(f"{name}: no ELF LOAD segments found")
+                  elif min(alignments) < 0x4000:
+                      errors.append(
+                          f"{name}: LOAD alignment(s) "
+                          + ", ".join(hex(v) for v in alignments)
+                          + " are below 0x4000"
+                      )
+                  else:
+                      print(f"{name}: all LOAD segments >= 0x4000")
+          if errors:
+              print("\n".join(errors))
+              raise SystemExit(1)
+          print("All arm64-v8a ELF LOAD segments are 16 KiB aligned.")
+          PY
+            echo "16 KiB arm64 ELF page alignment passed."
+          else
+            echo "No ELF reader available; 16 KiB page alignment cannot be verified." | tee diagnostics/arm64-elf-page-alignment.txt
+            echo "::error::No ELF reader available; 16 KiB page alignment cannot be verified."
+            exit 1
+          fi
+
+          jarsigner -verify -verbose -certs "$AAB" > diagnostics/aab-signature.txt
+          sha256sum "$APK" > diagnostics/sha256.txt
+          sha256sum "$AAB" > diagnostics/aab-sha256.txt
+
+          cp "$APK" release/Tanga-Retro-Hub-CanyonWing.apk
+          cp "$AAB" release/Tanga-Retro-Hub-CanyonWing.aab
+          echo "Verified package ID, label, launcher, icons, INTERNET permission, APK/AAB signatures, 16 KiB alignment, and checksums."
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tanga-Retro-Hub-APK
+          path: release/Tanga-Retro-Hub-CanyonWing.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tanga-Retro-Hub-AAB
+          path: release/Tanga-Retro-Hub-CanyonWing.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tanga-Retro-Hub-Diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 30
