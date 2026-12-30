@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:canyon_strike/games/canyon_strike/screens/canyon_strike_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/audio/sound_manager.dart';
+import '../../core/models/country_catalog.dart';
 import '../../core/models/game_entry.dart';
 import '../../core/storage/local_score_repository.dart';
 import '../../core/theme/retro_theme.dart';
@@ -831,6 +834,93 @@ class _HubSettingsSheet extends ConsumerWidget {
                   ),
                 ),
               ],
+            ),
+            const Divider(height: 22),
+            const Text(
+              'Ülke / Bölge (Sıralama İçin)',
+              style: TextStyle(
+                color: RetroColors.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Ulusal ve dünya geneli liderlik tablolarında gösterilecek ülke bayrağı',
+              style: TextStyle(
+                color: RetroColors.textMuted,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Builder(
+              builder: (context) {
+                final activeCode = normalizeCountryCode(settings.countryCode);
+                final knownCountry = findCountryByCode(activeCode);
+                final countryItems = <CountryInfo>[
+                  if (knownCountry == null)
+                    CountryInfo(
+                      code: activeCode,
+                      nameTr: activeCode,
+                      nameEn: activeCode,
+                    ),
+                  ...kSupportedCountries,
+                ];
+
+                return DropdownButtonFormField<String>(
+                  value: activeCode,
+                  isExpanded: true,
+                  dropdownColor: RetroColors.surfaceContainer,
+                  style: const TextStyle(
+                    color: RetroColors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: RetroColors.surfaceContainer,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: const BorderSide(
+                        color: RetroColors.borderSubtle,
+                      ),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: const BorderSide(
+                        color: RetroColors.borderSubtle,
+                      ),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: const BorderSide(
+                        color: RetroColors.neonCyan,
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                  items: countryItems
+                      .map(
+                        (country) => DropdownMenuItem<String>(
+                          value: country.code,
+                          child: Text(
+                            '${country.flag} ${country.nameTr} (${country.code})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(growable: false),
+                  onChanged: (selected) {
+                    if (selected == null) return;
+                    ref.read(soundManagerProvider).playClick();
+                    unawaited(notifier.setCountryCode(selected));
+                  },
+                );
+              },
             ),
           ],
         ),

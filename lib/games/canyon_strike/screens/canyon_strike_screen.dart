@@ -7,7 +7,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/audio/sound_manager.dart';
+import '../../../core/models/country_catalog.dart';
 import '../../../core/models/score_entry.dart';
+import '../../../core/network/leaderboard_api.dart';
 import '../../../core/storage/local_score_repository.dart';
 import '../../../core/theme/retro_theme.dart';
 import '../../../hub/game_registry.dart';
@@ -44,12 +46,12 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
       duration: const Duration(milliseconds: 650),
     )..repeat(reverse: true);
 
-    _callsignController = TextEditingController(text: 'ACE');
+    final settings = ref.read(playerSettingsProvider);
+    _callsignController = TextEditingController(text: settings.playerCallsign);
 
     final soundManager = ref.read(soundManagerProvider);
     unawaited(soundManager.preload());
 
-    final settings = ref.read(playerSettingsProvider);
     final initialHighScore =
         ref.read(highScoreProvider(kCanyonStrikeGameId)).valueOrNull ?? 0;
 
@@ -97,6 +99,10 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
 
     final trimmed = _callsignController.text.trim().toUpperCase();
     final callsign = trimmed.isEmpty ? 'ACE' : trimmed;
+    final settings = ref.read(playerSettingsProvider);
+    final countryCode = normalizeCountryCode(settings.countryCode);
+    final repository = ref.read(localScoreRepositoryProvider);
+    final playerId = await repository.getOrCreatePlayerId();
 
     final entry = ScoreEntry(
       gameId: kCanyonStrikeGameId,
@@ -104,11 +110,31 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
       score: hud.score,
       sector: hud.sector,
       achievedAt: DateTime.now().toUtc(),
+      countryCode: countryCode,
+      playerId: playerId,
+      synced: false,
     );
 
-    await ref.read(localScoreRepositoryProvider).saveScore(entry);
+    await repository.saveScore(entry);
+    unawaited(
+      ref.read(playerSettingsProvider.notifier).setPlayerCallsign(callsign),
+    );
+
+    var syncedToCloud = false;
+    final config = ref.read(leaderboardConfigProvider);
+    if (config.isCloudReady) {
+      try {
+        await ref.read(leaderboardApiClientProvider).submitScore(entry);
+        await repository.markScoreSynced(entry);
+        syncedToCloud = true;
+      } catch (_) {
+        syncedToCloud = false;
+      }
+    }
+
     ref.invalidate(highScoreProvider(kCanyonStrikeGameId));
     ref.invalidate(gameScoresProvider(kCanyonStrikeGameId));
+    ref.invalidate(leaderboardPageProvider);
 
     if (!mounted) return;
     setState(() {
@@ -121,7 +147,11 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
       ..showSnackBar(
         SnackBar(
           duration: const Duration(seconds: 2),
-          content: Text('$callsign • ${hud.score} puan liderlik tablosuna kaydedildi!'),
+          content: Text(
+            syncedToCloud
+                ? '$callsign (${countryFlagFromCode(countryCode)} $countryCode) • ${hud.score} puan buluta kaydedildi!'
+                : '$callsign (${countryFlagFromCode(countryCode)} $countryCode) • ${hud.score} puan yerel tabloya kaydedildi!',
+          ),
         ),
       );
   }
@@ -304,6 +334,7 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
                 if (hud.phase == GamePhase.gameOver)
                   _GameOverOverlay(
                     hud: hud,
+                    countryCode: ref.watch(playerSettingsProvider).countryCode,
                     pulseAnimation: _pulseController,
                     callsignController: _callsignController,
                     scoreSaved: _scoreSaved,
@@ -958,6 +989,7 @@ class _PauseOverlay extends StatelessWidget {
 class _GameOverOverlay extends StatelessWidget {
   const _GameOverOverlay({
     required this.hud,
+    required this.countryCode,
     required this.pulseAnimation,
     required this.callsignController,
     required this.scoreSaved,
@@ -969,6 +1001,7 @@ class _GameOverOverlay extends StatelessWidget {
   });
 
   final CanyonHudState hud;
+  final String countryCode;
   final Animation<double> pulseAnimation;
   final TextEditingController callsignController;
   final bool scoreSaved;
@@ -1090,63 +1123,93 @@ class _GameOverOverlay extends StatelessWidget {
                     ),
                     const SizedBox(height: 16),
 
-                    // Pilot callsign input & Save Score CTA.
-                    TextField(
-                      controller: callsignController,
-                      enabled: !scoreSaved && !savingScore,
-                      maxLength: 12,
-                      textCapitalization: TextCapitalization.characters,
-                      inputFormatters: <TextInputFormatter>[
-                        LengthLimitingTextInputFormatter(12),
-                        FilteringTextInputFormatter.allow(
-                          RegExp(r'[A-Za-z0-9 _\-]'),
+                    // Pilot callsign input, country badge & Save Score CTA.
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Expanded(
+                          child: TextField(
+                            controller: callsignController,
+                            enabled: !scoreSaved && !savingScore,
+                            maxLength: 12,
+                            textCapitalization: TextCapitalization.characters,
+                            inputFormatters: <TextInputFormatter>[
+                              LengthLimitingTextInputFormatter(12),
+                              FilteringTextInputFormatter.allow(
+                                RegExp(r'[A-Za-z0-9 _\-]'),
+                              ),
+                              _UpperCaseTextFormatter(),
+                            ],
+                            style: const TextStyle(
+                              color: RetroColors.textPrimary,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.2,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: 'PİLOT ÇAĞRI ADI',
+                              labelStyle: const TextStyle(
+                                color: RetroColors.textMuted,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                              hintText: 'ACE',
+                              hintStyle:
+                                  const TextStyle(color: RetroColors.textMuted),
+                              counterStyle: const TextStyle(
+                                color: RetroColors.textMuted,
+                                fontSize: 11,
+                              ),
+                              filled: true,
+                              fillColor: RetroColors.surfaceContainer,
+                              prefixIcon: const Icon(
+                                Icons.badge_rounded,
+                                color: RetroColors.neonCyan,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(14),
+                                borderSide: const BorderSide(
+                                  color: RetroColors.borderSubtle,
+                                ),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(14),
+                                borderSide: const BorderSide(
+                                  color: RetroColors.borderSubtle,
+                                ),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(14),
+                                borderSide: const BorderSide(
+                                  color: RetroColors.neonCyan,
+                                  width: 1.5,
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
-                        _UpperCaseTextFormatter(),
+                        const SizedBox(width: 8),
+                        Container(
+                          height: 54,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: RetroColors.surfaceContainer,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: const Color.fromRGBO(34, 211, 238, 0.45),
+                            ),
+                          ),
+                          child: Text(
+                            '${countryFlagFromCode(countryCode)} ${normalizeCountryCode(countryCode)}',
+                            style: const TextStyle(
+                              color: RetroColors.textPrimary,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.6,
+                            ),
+                          ),
+                        ),
                       ],
-                      style: const TextStyle(
-                        color: RetroColors.textPrimary,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.2,
-                      ),
-                      decoration: InputDecoration(
-                        labelText: 'PİLOT ÇAĞRI ADI',
-                        labelStyle: const TextStyle(
-                          color: RetroColors.textMuted,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                        hintText: 'ACE',
-                        hintStyle: const TextStyle(color: RetroColors.textMuted),
-                        counterStyle: const TextStyle(
-                          color: RetroColors.textMuted,
-                          fontSize: 11,
-                        ),
-                        filled: true,
-                        fillColor: RetroColors.surfaceContainer,
-                        prefixIcon: const Icon(
-                          Icons.badge_rounded,
-                          color: RetroColors.neonCyan,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: const BorderSide(
-                            color: RetroColors.borderSubtle,
-                          ),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: const BorderSide(
-                            color: RetroColors.borderSubtle,
-                          ),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: const BorderSide(
-                            color: RetroColors.neonCyan,
-                            width: 1.5,
-                          ),
-                        ),
-                      ),
                     ),
                     const SizedBox(height: 8),
                     FilledButton.icon(

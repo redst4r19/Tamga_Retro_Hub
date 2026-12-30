@@ -2,17 +2,64 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
+import '../models/country_catalog.dart';
 import '../models/score_entry.dart';
 import '../storage/local_score_repository.dart';
 
-/// Contract for fetching and submitting leaderboard scores.
+/// Contract for fetching local, country, and global leaderboard rankings and
+/// submitting scores.
 abstract class LeaderboardApiClient {
-  Future<List<ScoreEntry>> fetchTopScores(String gameId, {int limit = 10});
+  Future<LeaderboardPage> fetchLeaderboard(
+    String gameId, {
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
+    int limit = 50,
+    String? playerId,
+  });
+
+  Future<List<ScoreEntry>> fetchTopScores(
+    String gameId, {
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
+    int limit = 10,
+  });
 
   Future<ScoreEntry> submitScore(ScoreEntry entry);
+
+  Future<int> syncPendingScores(String gameId);
+}
+
+/// Immutable query key used by Riverpod providers for scoped leaderboards.
+@immutable
+class LeaderboardQuery {
+  const LeaderboardQuery({
+    required this.gameId,
+    this.scope = LeaderboardScope.local,
+    this.countryCode,
+    this.limit = 50,
+  });
+
+  final String gameId;
+  final LeaderboardScope scope;
+  final String? countryCode;
+  final int limit;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is LeaderboardQuery &&
+        other.gameId == gameId &&
+        other.scope == scope &&
+        other.countryCode == countryCode &&
+        other.limit == limit;
+  }
+
+  @override
+  int get hashCode => Object.hash(gameId, scope, countryCode, limit);
 }
 
 /// Exception thrown when the remote leaderboard API returns a non-2xx response
@@ -146,38 +193,89 @@ class HmacRequestSigner {
 }
 
 /// Oracle Cloud REST leaderboard client protected by JWT + HMAC-SHA256 signing.
+/// Supports both global (worldwide) and country-scoped rankings.
 class OracleCloudLeaderboardClient implements LeaderboardApiClient {
   OracleCloudLeaderboardClient({
     required this.baseUrl,
     required this.signer,
+    this.localRepository,
     http.Client? httpClient,
     this.timeout = const Duration(seconds: 8),
   }) : _httpClient = httpClient ?? http.Client();
 
   final Uri baseUrl;
   final HmacRequestSigner signer;
+  final LocalScoreRepository? localRepository;
   final http.Client _httpClient;
   final Duration timeout;
 
   String _joinPath(String basePath, String suffix) {
-    final cleanBase =
-        basePath.endsWith('/') ? basePath.substring(0, basePath.length - 1) : basePath;
+    final cleanBase = basePath.endsWith('/')
+        ? basePath.substring(0, basePath.length - 1)
+        : basePath;
     final cleanSuffix = suffix.startsWith('/') ? suffix : '/$suffix';
     return '$cleanBase$cleanSuffix';
   }
 
+  List<ScoreEntry> _withRanks(List<ScoreEntry> entries) {
+    return List<ScoreEntry>.generate(
+      entries.length,
+      (index) => entries[index].rank != null
+          ? entries[index]
+          : entries[index].copyWith(rank: index + 1),
+      growable: false,
+    );
+  }
+
   @override
-  Future<List<ScoreEntry>> fetchTopScores(
+  Future<LeaderboardPage> fetchLeaderboard(
     String gameId, {
-    int limit = 10,
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
+    int limit = 50,
+    String? playerId,
   }) async {
+    if (scope == LeaderboardScope.local && localRepository != null) {
+      final localScores = await localRepository!.loadScores(gameId);
+      final ranked = _withRanks(
+        localScores.take(limit).toList(growable: false),
+      );
+      return LeaderboardPage(
+        gameId: gameId,
+        scope: LeaderboardScope.local,
+        entries: ranked,
+        playerEntry: ranked.isNotEmpty ? ranked.first : null,
+        totalPlayers: ranked.length,
+        isOfflineFallback: false,
+        fetchedAt: DateTime.now().toUtc(),
+      );
+    }
+
+    final remoteScope = scope == LeaderboardScope.local
+        ? LeaderboardScope.global
+        : scope;
+    final normalizedCountry = remoteScope == LeaderboardScope.country
+        ? normalizeCountryCode(countryCode)
+        : null;
+
     final path = _joinPath(
       baseUrl.path,
       '/v1/games/${Uri.encodeComponent(gameId)}/leaderboard',
     );
+    final queryParams = <String, String>{
+      'scope': remoteScope.apiValue,
+      'limit': limit.toString(),
+    };
+    if (normalizedCountry != null) {
+      queryParams['country'] = normalizedCountry;
+    }
+    if (playerId != null && playerId.trim().isNotEmpty) {
+      queryParams['playerId'] = playerId.trim();
+    }
+
     final uri = baseUrl.replace(
       path: path,
-      queryParameters: <String, String>{'limit': limit.toString()},
+      queryParameters: queryParams,
     );
     final headers = signer.signHeaders(
       method: 'GET',
@@ -185,7 +283,8 @@ class OracleCloudLeaderboardClient implements LeaderboardApiClient {
       body: '',
     );
 
-    final response = await _httpClient.get(uri, headers: headers).timeout(timeout);
+    final response =
+        await _httpClient.get(uri, headers: headers).timeout(timeout);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw LeaderboardApiException(
         'Failed to fetch leaderboard: HTTP ${response.statusCode}',
@@ -195,26 +294,74 @@ class OracleCloudLeaderboardClient implements LeaderboardApiClient {
 
     final decoded = jsonDecode(response.body);
     final List<dynamic> rawList;
+    ScoreEntry? playerEntry;
+    var totalPlayers = 0;
+
     if (decoded is List) {
       rawList = decoded;
-    } else if (decoded is Map && decoded['scores'] is List) {
-      rawList = decoded['scores'] as List<dynamic>;
-    } else if (decoded is Map && decoded['items'] is List) {
-      rawList = decoded['items'] as List<dynamic>;
+    } else if (decoded is Map) {
+      final scoresNode = decoded['scores'] ?? decoded['items'];
+      if (scoresNode is! List) {
+        throw const LeaderboardApiException(
+          'Unexpected leaderboard response format',
+        );
+      }
+      rawList = scoresNode;
+
+      final rawPlayerEntry = decoded['playerEntry'];
+      if (rawPlayerEntry is Map) {
+        playerEntry = ScoreEntry.fromJson(
+          Map<String, dynamic>.from(rawPlayerEntry),
+        ).copyWith(synced: true);
+      }
+
+      final rawTotal = decoded['totalPlayers'];
+      if (rawTotal is num) {
+        totalPlayers = rawTotal.toInt();
+      }
     } else {
       throw const LeaderboardApiException(
         'Unexpected leaderboard response format',
       );
     }
 
-    return rawList
-        .whereType<Map>()
-        .map(
-          (item) => ScoreEntry.fromJson(
-            Map<String, dynamic>.from(item),
-          ).copyWith(synced: true),
-        )
-        .toList(growable: false);
+    final parsedEntries = _withRanks(
+      rawList
+          .whereType<Map>()
+          .map(
+            (item) => ScoreEntry.fromJson(
+              Map<String, dynamic>.from(item),
+            ).copyWith(synced: true),
+          )
+          .toList(growable: false),
+    );
+
+    return LeaderboardPage(
+      gameId: gameId,
+      scope: remoteScope,
+      countryCode: normalizedCountry,
+      entries: parsedEntries,
+      playerEntry: playerEntry,
+      totalPlayers: totalPlayers > 0 ? totalPlayers : parsedEntries.length,
+      isOfflineFallback: false,
+      fetchedAt: DateTime.now().toUtc(),
+    );
+  }
+
+  @override
+  Future<List<ScoreEntry>> fetchTopScores(
+    String gameId, {
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
+    int limit = 10,
+  }) async {
+    final page = await fetchLeaderboard(
+      gameId,
+      scope: scope,
+      countryCode: countryCode,
+      limit: limit,
+    );
+    return page.entries.take(limit).toList(growable: false);
   }
 
   @override
@@ -224,7 +371,10 @@ class OracleCloudLeaderboardClient implements LeaderboardApiClient {
       '/v1/games/${Uri.encodeComponent(entry.gameId)}/scores',
     );
     final uri = baseUrl.replace(path: path);
-    final body = jsonEncode(entry.toJson());
+    final normalizedEntry = entry.copyWith(
+      countryCode: normalizeCountryCode(entry.countryCode),
+    );
+    final body = jsonEncode(normalizedEntry.toJson());
     final headers = signer.signHeaders(
       method: 'POST',
       path: path,
@@ -242,7 +392,7 @@ class OracleCloudLeaderboardClient implements LeaderboardApiClient {
     }
 
     if (response.body.trim().isEmpty) {
-      return entry.copyWith(synced: true);
+      return normalizedEntry.copyWith(synced: true);
     }
 
     final decoded = jsonDecode(response.body);
@@ -250,7 +400,27 @@ class OracleCloudLeaderboardClient implements LeaderboardApiClient {
       return ScoreEntry.fromJson(Map<String, dynamic>.from(decoded))
           .copyWith(synced: true);
     }
-    return entry.copyWith(synced: true);
+    return normalizedEntry.copyWith(synced: true);
+  }
+
+  @override
+  Future<int> syncPendingScores(String gameId) async {
+    final repo = localRepository;
+    if (repo == null) return 0;
+
+    final pending = await repo.loadUnsyncedScores(gameId);
+    var syncedCount = 0;
+    for (final entry in pending) {
+      try {
+        await submitScore(entry);
+        await repo.markScoreSynced(entry);
+        syncedCount++;
+      } catch (_) {
+        // Keep remaining unsynced records queued for the next retry.
+        continue;
+      }
+    }
+    return syncedCount;
   }
 
   void close() {
@@ -264,13 +434,75 @@ class LocalFallbackLeaderboardClient implements LeaderboardApiClient {
 
   final LocalScoreRepository _repository;
 
+  List<ScoreEntry> _withRanks(List<ScoreEntry> entries) {
+    return List<ScoreEntry>.generate(
+      entries.length,
+      (index) => entries[index].copyWith(rank: index + 1),
+      growable: false,
+    );
+  }
+
+  @override
+  Future<LeaderboardPage> fetchLeaderboard(
+    String gameId, {
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
+    int limit = 50,
+    String? playerId,
+  }) async {
+    final localScores = await _repository.loadScores(gameId);
+    final now = DateTime.now().toUtc();
+
+    if (scope == LeaderboardScope.country) {
+      final normalized = normalizeCountryCode(countryCode);
+      final filtered = localScores
+          .where(
+            (entry) => normalizeCountryCode(entry.countryCode) == normalized,
+          )
+          .take(limit)
+          .toList(growable: false);
+      final ranked = _withRanks(filtered);
+      return LeaderboardPage(
+        gameId: gameId,
+        scope: LeaderboardScope.country,
+        countryCode: normalized,
+        entries: ranked,
+        playerEntry: ranked.isNotEmpty ? ranked.first : null,
+        totalPlayers: ranked.length,
+        isOfflineFallback: true,
+        fetchedAt: now,
+      );
+    }
+
+    final ranked = _withRanks(
+      localScores.take(limit).toList(growable: false),
+    );
+    return LeaderboardPage(
+      gameId: gameId,
+      scope: scope,
+      countryCode: scope == LeaderboardScope.global ? null : countryCode,
+      entries: ranked,
+      playerEntry: ranked.isNotEmpty ? ranked.first : null,
+      totalPlayers: ranked.length,
+      isOfflineFallback: scope != LeaderboardScope.local,
+      fetchedAt: now,
+    );
+  }
+
   @override
   Future<List<ScoreEntry>> fetchTopScores(
     String gameId, {
+    LeaderboardScope scope = LeaderboardScope.local,
+    String? countryCode,
     int limit = 10,
   }) async {
-    final scores = await _repository.loadScores(gameId);
-    return scores.take(limit).toList(growable: false);
+    final page = await fetchLeaderboard(
+      gameId,
+      scope: scope,
+      countryCode: countryCode,
+      limit: limit,
+    );
+    return page.entries.take(limit).toList(growable: false);
   }
 
   @override
@@ -278,21 +510,38 @@ class LocalFallbackLeaderboardClient implements LeaderboardApiClient {
     await _repository.saveScore(entry);
     return entry.copyWith(synced: false);
   }
+
+  @override
+  Future<int> syncPendingScores(String gameId) async => 0;
 }
 
 /// Runtime configuration describing whether an Oracle Cloud leaderboard endpoint
-/// was supplied via `--dart-define=TAMGA_API_BASE_URL=...`.
+/// was supplied via `--dart-define=TAMGA_API_BASE_URL=...`,
+/// `--dart-define=TAMGA_HMAC_SECRET=...`, and `--dart-define=TAMGA_API_JWT=...`.
 class LeaderboardConfig {
-  const LeaderboardConfig({this.baseUrl = envBaseUrl});
+  const LeaderboardConfig({
+    this.baseUrl = envBaseUrl,
+    this.hmacSecret = envHmacSecret,
+    this.jwtToken = envJwtToken,
+  });
 
   static const String envBaseUrl = String.fromEnvironment('TAMGA_API_BASE_URL');
+  static const String envHmacSecret =
+      String.fromEnvironment('TAMGA_HMAC_SECRET');
+  static const String envJwtToken = String.fromEnvironment('TAMGA_API_JWT');
 
   final String baseUrl;
+  final String hmacSecret;
+  final String jwtToken;
 
   bool get isConfigured => baseUrl.trim().isNotEmpty;
 
+  bool get hasSigningSecret => hmacSecret.trim().isNotEmpty;
+
+  bool get isCloudReady => isConfigured && hasSigningSecret;
+
   String get statusLabel =>
-      isConfigured ? 'Oracle Cloud Connected' : 'Offline Local Mode';
+      isCloudReady ? 'Oracle Cloud Bağlı' : 'Yerel Mod (Bulut Hazır)';
 }
 
 /// Provider exposing the active [LeaderboardConfig].
@@ -301,9 +550,40 @@ final leaderboardConfigProvider = Provider<LeaderboardConfig>(
 );
 
 /// Provider exposing the active [LeaderboardApiClient].
-/// Defaults to [LocalFallbackLeaderboardClient] until Oracle Cloud credentials
-/// and endpoints are configured.
+/// Switches automatically to [OracleCloudLeaderboardClient] when both
+/// `TAMGA_API_BASE_URL` and `TAMGA_HMAC_SECRET` are provided at build time.
 final leaderboardApiClientProvider = Provider<LeaderboardApiClient>((ref) {
+  final config = ref.watch(leaderboardConfigProvider);
   final repository = ref.watch(localScoreRepositoryProvider);
+
+  if (config.isCloudReady) {
+    final parsed = Uri.tryParse(config.baseUrl.trim());
+    if (parsed != null && parsed.hasScheme) {
+      return OracleCloudLeaderboardClient(
+        baseUrl: parsed,
+        signer: HmacRequestSigner(
+          hmacSecret: config.hmacSecret,
+          jwtToken: config.jwtToken,
+        ),
+        localRepository: repository,
+      );
+    }
+  }
   return LocalFallbackLeaderboardClient(repository);
 });
+
+/// Provider returning a scoped [LeaderboardPage] (local, country, or global).
+final leaderboardPageProvider =
+    FutureProvider.family<LeaderboardPage, LeaderboardQuery>(
+  (ref, query) async {
+    final client = ref.watch(leaderboardApiClientProvider);
+    final playerId = await ref.watch(playerIdProvider.future);
+    return client.fetchLeaderboard(
+      query.gameId,
+      scope: query.scope,
+      countryCode: query.countryCode,
+      limit: query.limit,
+      playerId: playerId,
+    );
+  },
+);
