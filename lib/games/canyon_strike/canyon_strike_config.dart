@@ -10,18 +10,19 @@ const double kWorldHeight = 640.0;
 /// Vertical height of a single procedural canyon terrain slice in world units.
 const double kSliceHeight = 32.0;
 
-/// Forward scrolling speed tiers (world units / second).
-const double kSpeedSlow = 115.0;
-const double kSpeedCruise = 175.0;
-const double kSpeedBoost = 255.0;
-const double kSectorSpeedBonus = 10.0;
-const double kMaxSectorSpeedBonus = 75.0;
+/// Forward scrolling speed tiers (world units / second) — calm retro opening
+/// that accelerates gently through mid-game and sharply at high sectors.
+const double kSpeedSlow = 62.0;
+const double kSpeedCruise = 96.0;
+const double kSpeedBoost = 148.0;
+const double kSectorSpeedBonus = 8.0;
+const double kMaxSectorSpeedBonus = 155.0;
 
-/// Fuel system tuning.
+/// Fuel system tuning (balanced for calmer opening speed).
 const double kMaxFuel = 100.0;
-const double kFuelDrainSlow = 3.6;
-const double kFuelDrainCruise = 5.0;
-const double kFuelDrainBoost = 7.2;
+const double kFuelDrainSlow = 2.6;
+const double kFuelDrainCruise = 3.8;
+const double kFuelDrainBoost = 5.6;
 const double kFuelRefillRate = 38.0;
 const double kLowFuelThreshold = 25.0;
 
@@ -47,12 +48,33 @@ const double kOpeningSafeZoneHeight = 420.0;
 const double kEnemySafeZoneHeight = 360.0;
 
 /// Player & projectile constants.
-const double kPlayerWidth = 36.0;
-const double kPlayerHeight = 38.0;
+const double kPlayerWidth = 48.0;
+const double kPlayerHeight = 50.0;
+const double kPlayerFixedY = 498.0;
 const double kPlayerKeyboardSpeed = 235.0;
 const double kPlayerFireCooldown = 0.16;
-const double kBoltRelativeSpeed = 560.0;
+const double kBoltRelativeSpeed = 540.0;
 const double kRespawnInvulnerabilitySeconds = 2.2;
+
+/// Nonlinear forward speed bonus added per sector (1-based).
+///
+/// - Sectors 1..4: gentle ramp (+8/sector -> 0, 8, 16, 24)
+/// - Sectors 5..7: noticeable mid-game climb (+14/sector -> 38, 52, 66)
+/// - Sectors 8+: serious high-level rush (+22/sector -> 88, 110, 132, 155 cap)
+double speedBonusForSector(int sector) {
+  final s = sector < 1 ? 1 : sector;
+  var bonus = 0.0;
+  for (var level = 2; level <= s; level++) {
+    if (level <= 4) {
+      bonus += 8.0;
+    } else if (level <= 7) {
+      bonus += 14.0;
+    } else {
+      bonus += 22.0;
+    }
+  }
+  return bonus.clamp(0.0, kMaxSectorSpeedBonus).toDouble();
+}
 
 /// Throttle modes controlling forward scroll speed and fuel consumption.
 enum SpeedMode {
@@ -74,13 +96,9 @@ extension SpeedModeTuning on SpeedMode {
     }
   }
 
-  /// Forward scroll speed scaled gently by current [sector] (1-based).
+  /// Forward scroll speed scaled nonlinearly by current [sector] (1-based).
   double speedForSector(int sector) {
-    final normalizedSector = sector < 1 ? 1 : sector;
-    final bonus = ((normalizedSector - 1) * kSectorSpeedBonus)
-        .clamp(0.0, kMaxSectorSpeedBonus)
-        .toDouble();
-    return baseSpeed + bonus;
+    return baseSpeed + speedBonusForSector(sector);
   }
 
   double get fuelDrainPerSecond {
@@ -94,17 +112,9 @@ extension SpeedModeTuning on SpeedMode {
     }
   }
 
-  /// Target player vertical position inside the 640px virtual viewport.
-  double get playerViewportY {
-    switch (this) {
-      case SpeedMode.slow:
-        return 535.0;
-      case SpeedMode.cruise:
-        return 515.0;
-      case SpeedMode.boost:
-        return 490.0;
-    }
-  }
+  /// Fixed vertical player anchor inside the 640px virtual viewport so the jet
+  /// never drifts upward or exits the screen.
+  double get playerViewportY => kPlayerFixedY;
 
   String get label {
     switch (this) {

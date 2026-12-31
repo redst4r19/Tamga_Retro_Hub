@@ -18,8 +18,10 @@ import 'level/canyon_generator.dart';
 
 /// Core Flame game engine for Canyon Wing (Vadi Akıncısı).
 ///
-/// Uses a fixed 360x640 virtual portrait resolution anchored at [Anchor.topLeft]
-/// with all gameplay entities mounted into [world].
+/// Uses a **fixed screen-space** 360x640 virtual portrait viewport anchored at
+/// `(0, 0)`. The camera viewfinder NEVER moves; instead, the procedural river
+/// world scrolls downward past the stationary bottom-anchored player jet via
+/// [worldToScreenY] and [screenToWorldY].
 class CanyonStrikeGame extends FlameGame
     with HasCollisionDetection, KeyboardEvents {
   CanyonStrikeGame({
@@ -78,9 +80,9 @@ class CanyonStrikeGame extends FlameGame
   bool _autoFire;
   double _dragSensitivity;
 
-  // Camera & player vertical scrolling state.
+  // World-space Y currently aligned with the TOP of the fixed 640px screen.
+  // Advances negatively as the player flies forward (up-river).
   double _cameraTopY = -kWorldHeight;
-  double _currentPlayerViewportY = SpeedMode.cruise.playerViewportY;
   double _checkpointY = 0.0;
 
   // Combat & input flags.
@@ -95,20 +97,29 @@ class CanyonStrikeGame extends FlameGame
   final List<SpawnDescriptor> _retainedSpawns = <SpawnDescriptor>[];
   final Set<int> _destroyedBridgeIds = <int>{};
 
-  // Public read-only accessors for Flame components & overlays.
+  // Public read-only accessors for Flame components, overlays, and tests.
   GamePhase get phase => _phase;
   SpeedMode get speedMode => _speedMode;
   double get cameraTopY => _cameraTopY;
   double get cameraBottomY => _cameraTopY + kWorldHeight;
   double get currentScrollSpeed => _speedMode.speedForSector(_sector);
+  double get playerScreenY => _worldReady ? _player.position.y : kPlayerFixedY;
+  double get playerWorldY => screenToWorldY(playerScreenY);
+
+  /// Converts a canyon world-space Y coordinate into fixed screen-space Y.
+  double worldToScreenY(double worldY) => worldY - _cameraTopY;
+
+  /// Converts a fixed screen-space Y coordinate into canyon world-space Y.
+  double screenToWorldY(double screenY) => screenY + _cameraTopY;
 
   @override
-  Color backgroundColor() => const Color(0xFF09101E);
+  Color backgroundColor() => const Color(0xFF1D4ED8);
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
     camera.viewfinder.anchor = Anchor.topLeft;
+    camera.viewfinder.position = Vector2.zero();
     await _setupRun(freshSeed: false);
   }
 
@@ -135,21 +146,22 @@ class CanyonStrikeGame extends FlameGame
     _moveRightPressed = false;
 
     _cameraTopY = -kWorldHeight;
-    _currentPlayerViewportY = _speedMode.playerViewportY;
     _checkpointY = 0.0;
     _retainedSpawns.clear();
     _destroyedBridgeIds.clear();
 
+    // Camera stays permanently locked to screen origin (0, 0).
+    camera.viewfinder.anchor = Anchor.topLeft;
+    camera.viewfinder.position = Vector2.zero();
+
     generator.reset(seed: _runSeed);
     generator.generateUpTo(_cameraTopY - kWorldHeight);
 
-    camera.viewfinder.position = Vector2(0.0, _cameraTopY);
-
     _terrain = CanyonTerrainComponent();
-    final startPlayerY = _cameraTopY + _currentPlayerViewportY;
-    final startX = _safeChannelCenterX(startPlayerY);
+    final startWorldY = screenToWorldY(kPlayerFixedY);
+    final startX = _safeChannelCenterX(startWorldY);
 
-    _player = PlayerJetComponent()..position = Vector2(startX, startPlayerY);
+    _player = PlayerJetComponent()..position = Vector2(startX, kPlayerFixedY);
 
     await world.add(_terrain);
     await world.add(_player);
@@ -182,18 +194,34 @@ class CanyonStrikeGame extends FlameGame
   }
 
   void _spawnComponentForDescriptor(SpawnDescriptor descriptor) {
+    final initialScreenY = worldToScreenY(descriptor.worldY);
     switch (descriptor.kind) {
       case SpawnKind.boat:
       case SpawnKind.chopper:
       case SpawnKind.striker:
-        world.add(EnemyComponent.fromDescriptor(descriptor));
+        world.add(
+          EnemyComponent.fromDescriptor(
+            descriptor,
+            initialScreenY: initialScreenY,
+          ),
+        );
         break;
       case SpawnKind.fuel:
-        world.add(FuelDepotComponent.fromDescriptor(descriptor));
+        world.add(
+          FuelDepotComponent.fromDescriptor(
+            descriptor,
+            initialScreenY: initialScreenY,
+          ),
+        );
         break;
       case SpawnKind.bridge:
         if (!_destroyedBridgeIds.contains(descriptor.id)) {
-          world.add(BridgeComponent.fromDescriptor(descriptor));
+          world.add(
+            BridgeComponent.fromDescriptor(
+              descriptor,
+              initialScreenY: initialScreenY,
+            ),
+          );
         }
         break;
     }
@@ -213,16 +241,11 @@ class CanyonStrikeGame extends FlameGame
       return;
     }
 
-    // 1. Advance camera upward (toward negative worldY).
+    // 1. Scroll the river world coordinate upward (toward negative worldY).
     _cameraTopY -= currentScrollSpeed * clampedDt;
-    camera.viewfinder.position.setValues(0.0, _cameraTopY);
 
-    // 2. Smoothly adjust player's vertical viewport anchor based on throttle.
-    final targetViewportY = _speedMode.playerViewportY;
-    final lerpFactor = 1.0 - math.exp(-8.0 * clampedDt);
-    _currentPlayerViewportY +=
-        (targetViewportY - _currentPlayerViewportY) * lerpFactor;
-    _player.position.y = _cameraTopY + _currentPlayerViewportY;
+    // 2. Keep player jet strictly anchored at the bottom of the screen.
+    _player.position.y = kPlayerFixedY;
 
     // 3. Apply held keyboard horizontal steering.
     final moveAxis =
@@ -232,11 +255,12 @@ class CanyonStrikeGame extends FlameGame
       _movePlayerHorizontally(dx, bankFromDirection: moveAxis);
     }
 
-    // 4. Generate terrain ahead & prune slices safely behind last checkpoint.
+    // 4. Generate terrain ahead & prune slices safely behind screen/checkpoint.
     generator.generateUpTo(_cameraTopY - kWorldHeight);
     _spawnDrainedDescriptors();
 
-    final pruneLimitY = _checkpointY + 420.0;
+    final pruneAnchorY = math.max(_checkpointY, screenToWorldY(kWorldHeight));
+    final pruneLimitY = pruneAnchorY + 420.0;
     generator.pruneBelow(pruneLimitY);
     _retainedSpawns.removeWhere((item) => item.worldY > pruneLimitY);
 
@@ -257,7 +281,7 @@ class CanyonStrikeGame extends FlameGame
       return;
     }
 
-    // 7. Check player terrain collision against canyon walls & center islands.
+    // 7. Check player terrain collision against world-space canyon slices.
     if (!_player.isInvulnerable) {
       final rect = _player.terrainHitboxWorldRect;
       if (generator.isRectCollidingTerrain(
@@ -311,7 +335,7 @@ class CanyonStrikeGame extends FlameGame
       PlayerBoltComponent(
         startPosition: Vector2(
           _player.position.x,
-          _player.position.y - (_player.size.y * 0.55),
+          _player.position.y - (_player.size.y * 0.50),
         ),
       ),
     );
@@ -325,20 +349,20 @@ class CanyonStrikeGame extends FlameGame
     }
   }
 
-  /// Spawns a retro pixel explosion in [world].
-  void spawnExplosion(Vector2 worldPosition, {bool big = false}) {
+  /// Spawns a retro pixel explosion in screen space inside [world].
+  void spawnExplosion(Vector2 screenPosition, {bool big = false}) {
     world.add(
       ExplosionEffectComponent(
-        startPosition: worldPosition,
+        startPosition: screenPosition,
         big: big,
       ),
     );
   }
 
-  /// Spawns a rising floating score or status text label in [world].
+  /// Spawns a rising floating score or status text label in screen space.
   void spawnFloatingLabel(
     String text,
-    Vector2 worldPosition, {
+    Vector2 screenPosition, {
     int red = 251,
     int green = 191,
     int blue = 36,
@@ -348,7 +372,7 @@ class CanyonStrikeGame extends FlameGame
     world.add(
       FloatingScoreComponent(
         text: text,
-        startPosition: worldPosition,
+        startPosition: screenPosition,
         red: red,
         green: green,
         blue: blue,
@@ -369,12 +393,12 @@ class CanyonStrikeGame extends FlameGame
   }
 
   /// Handles fuel depot destruction by a player plasma bolt.
-  void onFuelDepotDestroyed(Vector2 worldPosition) {
+  void onFuelDepotDestroyed(Vector2 screenPosition) {
     _addScore(kScoreFuelDestroy);
-    spawnExplosion(worldPosition, big: true);
+    spawnExplosion(screenPosition, big: true);
     spawnFloatingLabel(
       '+$kScoreFuelDestroy',
-      worldPosition,
+      screenPosition,
       red: 34,
       green: 211,
       blue: 238,
@@ -384,8 +408,8 @@ class CanyonStrikeGame extends FlameGame
   }
 
   /// Handles non-fatal hit on a multi-HP sector bridge.
-  void onBridgeDamaged(Vector2 worldPosition) {
-    spawnExplosion(worldPosition);
+  void onBridgeDamaged(Vector2 screenPosition) {
+    spawnExplosion(screenPosition);
     _soundManager.playExplosion();
   }
 
@@ -395,7 +419,7 @@ class CanyonStrikeGame extends FlameGame
     final points = kScoreBridgeBase + (bridge.sector * kScoreBridgeSectorBonus);
     _addScore(points);
 
-    // Chained multi-explosion across the span.
+    // Chained multi-explosion across the span in screen space.
     final center = bridge.position.clone();
     final spread = bridge.size.x * 0.30;
     spawnExplosion(Vector2(center.x - spread, center.y));
@@ -403,7 +427,8 @@ class CanyonStrikeGame extends FlameGame
     spawnExplosion(Vector2(center.x + spread, center.y));
 
     _sector = bridge.sector + 1;
-    _checkpointY = bridge.position.y;
+    // Save checkpoint in canyon WORLD coordinates so respawn aligns cleanly.
+    _checkpointY = bridge.worldY;
 
     spawnFloatingLabel(
       '+$points',
@@ -472,28 +497,26 @@ class CanyonStrikeGame extends FlameGame
 
   void _respawnAtCheckpoint() {
     _speedMode = SpeedMode.cruise;
-    _currentPlayerViewportY = _speedMode.playerViewportY;
     _fuel = kMaxFuel;
     _refuelingThisFrame = false;
     _fireCooldown = 0.25;
 
-    final double respawnPlayerY;
     if (_checkpointY >= 0.0) {
       _cameraTopY = -kWorldHeight;
-      respawnPlayerY = _cameraTopY + _currentPlayerViewportY;
     } else {
-      respawnPlayerY = _checkpointY - 96.0;
-      _cameraTopY = respawnPlayerY - _currentPlayerViewportY;
+      _cameraTopY = (_checkpointY - 96.0) - kPlayerFixedY;
     }
+
+    // Keep camera locked at screen origin.
+    camera.viewfinder.position = Vector2.zero();
 
     generator.generateUpTo(_cameraTopY - kWorldHeight);
     final freshSpawns = generator.drainSpawns();
     _retainedSpawns.addAll(freshSpawns);
 
-    camera.viewfinder.position.setValues(0.0, _cameraTopY);
-
-    final spawnX = _safeChannelCenterX(respawnPlayerY);
-    _player.position.setValues(spawnX, respawnPlayerY);
+    final respawnWorldY = screenToWorldY(kPlayerFixedY);
+    final spawnX = _safeChannelCenterX(respawnWorldY);
+    _player.position.setValues(spawnX, kPlayerFixedY);
     _player.bank = 0.0;
     _player.setInvulnerable(kRespawnInvulnerabilitySeconds);
 
@@ -514,17 +537,17 @@ class CanyonStrikeGame extends FlameGame
 
     for (final descriptor in _retainedSpawns) {
       if (descriptor.kind == SpawnKind.bridge) {
-        if (descriptor.worldY < respawnPlayerY - 60.0 &&
+        if (descriptor.worldY < respawnWorldY - 60.0 &&
             !_destroyedBridgeIds.contains(descriptor.id)) {
           _spawnComponentForDescriptor(descriptor);
         }
       } else if (descriptor.kind == SpawnKind.fuel) {
-        if (descriptor.worldY < respawnPlayerY - 80.0) {
+        if (descriptor.worldY < respawnWorldY - 80.0) {
           _spawnComponentForDescriptor(descriptor);
         }
       } else {
         // Keep immediate zone around respawn clear of enemies.
-        if (descriptor.worldY < respawnPlayerY - 240.0) {
+        if (descriptor.worldY < respawnWorldY - 240.0) {
           _spawnComponentForDescriptor(descriptor);
         }
       }
@@ -532,7 +555,7 @@ class CanyonStrikeGame extends FlameGame
 
     spawnFloatingLabel(
       'KONTROL NOKTASI',
-      Vector2(kWorldWidth * 0.5, respawnPlayerY - 46.0),
+      Vector2(kWorldWidth * 0.5, kPlayerFixedY - 46.0),
       red: 34,
       green: 211,
       blue: 238,
@@ -555,7 +578,7 @@ class CanyonStrikeGame extends FlameGame
         _lives += 1;
         spawnFloatingLabel(
           '+1 CAN!',
-          Vector2(_player.position.x, _player.position.y - 32.0),
+          Vector2(_player.position.x, _player.position.y - 36.0),
           red: 16,
           green: 185,
           blue: 129,

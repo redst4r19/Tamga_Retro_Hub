@@ -18,25 +18,30 @@ enum EnemyType {
   strikerJet,
 }
 
-/// Horizontally patrolling canyon enemy supporting boats, choppers, and striker
-/// interceptor darts with collision-safe destruction guards.
+/// Horizontally patrolling canyon enemy anchored to canyon [worldY] and
+/// mapped into fixed screen space every tick.
 class EnemyComponent extends PositionComponent
     with HasGameReference<CanyonStrikeGame>, CollisionCallbacks {
   EnemyComponent({
     required this.enemyType,
-    required Vector2 startPosition,
+    required double startX,
+    required this.worldY,
+    required double initialScreenY,
     required this.facingRight,
     required this.patrolMinX,
     required this.patrolMaxX,
     required this.sector,
   }) : super(
-          position: startPosition,
+          position: Vector2(startX, initialScreenY),
           size: _sizeFor(enemyType),
           anchor: Anchor.center,
           priority: 10,
         );
 
-  factory EnemyComponent.fromDescriptor(SpawnDescriptor descriptor) {
+  factory EnemyComponent.fromDescriptor(
+    SpawnDescriptor descriptor, {
+    required double initialScreenY,
+  }) {
     final EnemyType type;
     switch (descriptor.kind) {
       case SpawnKind.boat:
@@ -55,7 +60,9 @@ class EnemyComponent extends PositionComponent
     }
     return EnemyComponent(
       enemyType: type,
-      startPosition: Vector2(descriptor.x, descriptor.worldY),
+      startX: descriptor.x,
+      worldY: descriptor.worldY,
+      initialScreenY: initialScreenY,
       facingRight: descriptor.facingRight,
       patrolMinX: descriptor.patrolMinX,
       patrolMaxX: descriptor.patrolMaxX,
@@ -66,15 +73,16 @@ class EnemyComponent extends PositionComponent
   static Vector2 _sizeFor(EnemyType type) {
     switch (type) {
       case EnemyType.patrolBoat:
-        return Vector2(40.0, 18.0);
+        return Vector2(46.0, 22.0);
       case EnemyType.chopper:
-        return Vector2(34.0, 26.0);
+        return Vector2(40.0, 30.0);
       case EnemyType.strikerJet:
-        return Vector2(32.0, 24.0);
+        return Vector2(38.0, 26.0);
     }
   }
 
   final EnemyType enemyType;
+  final double worldY;
   final double patrolMinX;
   final double patrolMaxX;
   final int sector;
@@ -98,17 +106,18 @@ class EnemyComponent extends PositionComponent
     final sectorStep = math.max(0, sector - 1);
     switch (enemyType) {
       case EnemyType.patrolBoat:
-        return math.min(86.0, 42.0 + sectorStep * 6.0);
+        return math.min(82.0, 36.0 + sectorStep * 6.0);
       case EnemyType.chopper:
-        return math.min(132.0, 74.0 + sectorStep * 8.0);
+        return math.min(126.0, 62.0 + sectorStep * 8.0);
       case EnemyType.strikerJet:
-        return math.min(220.0, 148.0 + sectorStep * 12.0);
+        return math.min(205.0, 128.0 + sectorStep * 12.0);
     }
   }
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
+    position.y = game.worldToScreenY(worldY);
     await add(
       RectangleHitbox(
         position: Vector2(2.0, 2.0),
@@ -123,14 +132,16 @@ class EnemyComponent extends PositionComponent
     if (isRemoved || isRemoving || _destroyed) return;
     if (game.phase != GamePhase.playing) return;
 
-    // Cull once far below the viewport.
-    if (position.y > game.cameraBottomY + 110.0) {
+    position.y = game.worldToScreenY(worldY);
+
+    // Cull once far below the fixed screen viewport.
+    if (position.y > kWorldHeight + 110.0) {
       removeFromParent();
       return;
     }
 
-    // Activate patrol once approaching the visible camera window.
-    final isActive = position.y >= game.cameraTopY - 120.0;
+    // Activate patrol once approaching the top of the viewport.
+    final isActive = position.y >= -120.0;
     if (!isActive) return;
 
     _animPhase += dt * (enemyType == EnemyType.chopper ? 22.0 : 9.0);

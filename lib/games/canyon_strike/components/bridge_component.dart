@@ -9,29 +9,34 @@ import '../rendering/pixel_art_painter.dart';
 import 'player_jet_component.dart';
 import 'projectile_component.dart';
 
-/// Reinforced sector checkpoint bridge spanning the narrowed canyon throat.
-///
-/// Destroying the bridge awards sector bonus points, triggers chained
-/// explosions, advances the active sector, and locks the respawn checkpoint.
+/// Reinforced sector checkpoint bridge anchored to canyon [worldY] spanning
+/// the narrowed river throat.
 class BridgeComponent extends PositionComponent
     with HasGameReference<CanyonStrikeGame>, CollisionCallbacks {
   BridgeComponent({
-    required Vector2 startPosition,
+    required double startX,
+    required this.worldY,
+    required double initialScreenY,
     required double bridgeWidth,
     required this.sector,
     this.spawnId = 0,
   })  : maxHp = sector == 1 ? 1 : (sector <= 3 ? 2 : 3),
         hp = sector == 1 ? 1 : (sector <= 3 ? 2 : 3),
         super(
-          position: startPosition,
-          size: Vector2(bridgeWidth, 30.0),
+          position: Vector2(startX, initialScreenY),
+          size: Vector2(bridgeWidth, 34.0),
           anchor: Anchor.center,
           priority: 9,
         );
 
-  factory BridgeComponent.fromDescriptor(SpawnDescriptor descriptor) {
+  factory BridgeComponent.fromDescriptor(
+    SpawnDescriptor descriptor, {
+    required double initialScreenY,
+  }) {
     return BridgeComponent(
-      startPosition: Vector2(descriptor.x, descriptor.worldY),
+      startX: descriptor.x,
+      worldY: descriptor.worldY,
+      initialScreenY: initialScreenY,
       bridgeWidth: descriptor.bridgeWidth > 0 ? descriptor.bridgeWidth : 132.0,
       sector: descriptor.sector,
       spawnId: descriptor.id,
@@ -41,12 +46,14 @@ class BridgeComponent extends PositionComponent
   final int spawnId;
   final int sector;
   final int maxHp;
+  final double worldY;
   int hp;
   bool _destroyed = false;
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
+    position.y = game.worldToScreenY(worldY);
     await add(RectangleHitbox());
   }
 
@@ -56,7 +63,9 @@ class BridgeComponent extends PositionComponent
     if (isRemoved || isRemoving || _destroyed) return;
     if (game.phase != GamePhase.playing) return;
 
-    if (position.y > game.cameraBottomY + 200.0) {
+    position.y = game.worldToScreenY(worldY);
+
+    if (position.y > kWorldHeight + 200.0) {
       removeFromParent();
     }
   }

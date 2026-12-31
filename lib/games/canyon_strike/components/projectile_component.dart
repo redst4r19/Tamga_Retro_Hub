@@ -8,7 +8,7 @@ import '../canyon_strike_config.dart';
 import '../canyon_strike_game.dart';
 import '../rendering/pixel_art_painter.dart';
 
-/// High-velocity upward plasma bolt fired by the player interceptor jet.
+/// High-velocity upward retro laser bolt fired in fixed screen space.
 class PlayerBoltComponent extends PositionComponent
     with HasGameReference<CanyonStrikeGame>, CollisionCallbacks {
   PlayerBoltComponent({required Vector2 startPosition})
@@ -31,23 +31,23 @@ class PlayerBoltComponent extends PositionComponent
     if (isRemoved || isRemoving) return;
     if (game.phase != GamePhase.playing) return;
 
-    final upwardSpeed = game.currentScrollSpeed + kBoltRelativeSpeed;
-    position.y -= upwardSpeed * dt;
+    position.y -= kBoltRelativeSpeed * dt;
 
-    // Remove once past the top of the viewport.
-    if (position.y < game.cameraTopY - 28.0) {
+    // Remove once past the top of the fixed screen viewport.
+    if (position.y < -28.0) {
       removeFromParent();
       return;
     }
 
-    // Bolts dissipate cleanly if fired into solid canyon cliffs or islands.
+    // Bolts dissipate cleanly if fired into solid canyon banks or islands.
     final halfW = size.x * 0.5;
     final halfH = size.y * 0.5;
+    final worldY = game.screenToWorldY(position.y);
     if (game.generator.isRectCollidingTerrain(
       position.x - halfW,
-      position.y - halfH,
+      worldY - halfH,
       position.x + halfW,
-      position.y + halfH,
+      worldY + halfH,
     )) {
       removeFromParent();
     }
@@ -59,14 +59,16 @@ class PlayerBoltComponent extends PositionComponent
   }
 }
 
-/// Retro pixel-spark radial burst & expanding shockwave ring effect.
-class ExplosionEffectComponent extends PositionComponent {
+/// Retro pixel-spark radial burst & expanding shockwave ring effect that drifts
+/// gently downward with river scrolling so blasts stay grounded in the canyon.
+class ExplosionEffectComponent extends PositionComponent
+    with HasGameReference<CanyonStrikeGame> {
   ExplosionEffectComponent({
     required Vector2 startPosition,
     this.big = false,
   })  : _duration = big ? 0.56 : 0.34,
         _sparkCount = big ? 18 : 10,
-        _maxRadius = big ? 48.0 : 26.0,
+        _maxRadius = big ? 50.0 : 28.0,
         super(
           position: startPosition,
           anchor: Anchor.center,
@@ -81,7 +83,7 @@ class ExplosionEffectComponent extends PositionComponent {
       final baseAngle = (i / _sparkCount) * math.pi * 2.0;
       final jitter = (rng.nextDouble() - 0.5) * 0.45;
       final speed = (_maxRadius * (0.75 + rng.nextDouble() * 0.65)) / _duration;
-      final sizePx = (big ? 3.2 : 2.2) + rng.nextDouble() * (big ? 3.0 : 2.0);
+      final sizePx = (big ? 4.0 : 3.0) + rng.nextDouble() * (big ? 3.5 : 2.0);
       final colorIdx = i % 3;
       return _ExplosionSpark(
         angle: baseAngle + jitter,
@@ -104,6 +106,9 @@ class ExplosionEffectComponent extends PositionComponent {
   void update(double dt) {
     super.update(dt);
     _elapsed += dt;
+    if (game.phase == GamePhase.playing) {
+      position.y += game.currentScrollSpeed * 0.45 * dt;
+    }
     if (_elapsed >= _duration) {
       removeFromParent();
     }
@@ -114,48 +119,51 @@ class ExplosionEffectComponent extends PositionComponent {
     final t = (_elapsed / _duration).clamp(0.0, 1.0).toDouble();
     final fade = (1.0 - t).clamp(0.0, 1.0).toDouble();
 
-    // 1. Expanding outer shockwave ring.
+    // 1. Expanding outer retro shockwave ring.
     final ringRadius = _maxRadius * (0.22 + 0.88 * math.sqrt(t));
     final ringPaint = Paint()
-      ..color = Color.fromRGBO(245, 158, 11, fade * 0.82)
+      ..color = Color.fromRGBO(250, 204, 21, fade * 0.86)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = big ? 3.2 * fade + 0.8 : 2.0 * fade + 0.6;
+      ..isAntiAlias = false
+      ..strokeWidth = big ? 4.0 * fade + 1.0 : 2.6 * fade + 0.8;
     canvas.drawCircle(Offset.zero, ringRadius, ringPaint);
 
-    // 2. Secondary cyan plasma wave on big blasts.
+    // 2. Secondary orange blast ring on big explosions.
     if (big) {
       final innerRingRadius = _maxRadius * (0.12 + 0.68 * t);
       canvas.drawCircle(
         Offset.zero,
         innerRingRadius,
         Paint()
-          ..color = Color.fromRGBO(34, 211, 238, fade * 0.65)
+          ..color = Color.fromRGBO(249, 115, 22, fade * 0.72)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0 * fade + 0.5,
+          ..isAntiAlias = false
+          ..strokeWidth = 2.6 * fade + 0.8,
       );
     }
 
-    // 3. Hot central flash core during first half of explosion.
+    // 3. Hot central pixelated flash core.
     if (t < 0.55) {
       final coreFade = (1.0 - (t / 0.55)).clamp(0.0, 1.0).toDouble();
       final coreR = _maxRadius * (0.42 * coreFade + 0.08);
-      canvas.drawCircle(
-        Offset.zero,
-        coreR,
-        Paint()..color = Color.fromRGBO(255, 251, 235, coreFade * 0.92),
+      canvas.drawRect(
+        Rect.fromCenter(center: Offset.zero, width: coreR * 1.6, height: coreR * 1.6),
+        Paint()
+          ..color = Color.fromRGBO(255, 251, 235, coreFade * 0.94)
+          ..isAntiAlias = false,
       );
     }
 
-    // 4. Radial retro square pixel sparks.
+    // 4. Radial chunky retro square pixel sparks.
     for (final spark in _sparks) {
       final dist = spark.speed * _elapsed * (1.0 - 0.35 * t);
-      final sx = math.cos(spark.angle) * dist;
-      final sy = math.sin(spark.angle) * dist;
-      final sparkSize = spark.size * (0.45 + 0.55 * fade);
+      final sx = ((math.cos(spark.angle) * dist) / 2.0).round() * 2.0;
+      final sy = ((math.sin(spark.angle) * dist) / 2.0).round() * 2.0;
+      final sparkSize = spark.size * (0.50 + 0.50 * fade);
 
       final Color sparkColor;
       if (spark.colorIndex == 0) {
-        sparkColor = Color.fromRGBO(251, 191, 36, fade);
+        sparkColor = Color.fromRGBO(250, 204, 21, fade);
       } else if (spark.colorIndex == 1) {
         sparkColor = Color.fromRGBO(239, 68, 68, fade);
       } else {
@@ -168,7 +176,9 @@ class ExplosionEffectComponent extends PositionComponent {
           width: sparkSize,
           height: sparkSize,
         ),
-        Paint()..color = sparkColor,
+        Paint()
+          ..color = sparkColor
+          ..isAntiAlias = false,
       );
     }
   }
@@ -193,9 +203,9 @@ class FloatingScoreComponent extends PositionComponent {
   FloatingScoreComponent({
     required this.text,
     required Vector2 startPosition,
-    this.red = 251,
-    this.green = 191,
-    this.blue = 36,
+    this.red = 250,
+    this.green = 204,
+    this.blue = 21,
     this.fontSize = 13.0,
     this.duration = 0.95,
   }) : super(
@@ -217,7 +227,7 @@ class FloatingScoreComponent extends PositionComponent {
   void update(double dt) {
     super.update(dt);
     _elapsed += dt;
-    position.y -= 44.0 * dt;
+    position.y -= 42.0 * dt;
     if (_elapsed >= duration) {
       removeFromParent();
     }
@@ -232,10 +242,10 @@ class FloatingScoreComponent extends PositionComponent {
       text: TextSpan(
         text: text,
         style: TextStyle(
-          color: Color.fromRGBO(9, 16, 30, alpha * 0.92),
+          color: Color.fromRGBO(9, 16, 30, alpha * 0.95),
           fontSize: fontSize,
           fontWeight: FontWeight.w900,
-          letterSpacing: 0.8,
+          letterSpacing: 0.9,
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -248,14 +258,14 @@ class FloatingScoreComponent extends PositionComponent {
           color: Color.fromRGBO(red, green, blue, alpha),
           fontSize: fontSize,
           fontWeight: FontWeight.w900,
-          letterSpacing: 0.8,
+          letterSpacing: 0.9,
         ),
       ),
       textDirection: TextDirection.ltr,
     )..layout();
 
     final offset = Offset(-fillPainter.width * 0.5, -fillPainter.height * 0.5);
-    shadowPainter.paint(canvas, offset + const Offset(1.2, 1.4));
+    shadowPainter.paint(canvas, offset + const Offset(1.5, 1.5));
     fillPainter.paint(canvas, offset);
   }
 }

@@ -7,8 +7,8 @@ import '../canyon_strike_game.dart';
 import '../rendering/pixel_art_painter.dart';
 import 'fuel_depot_component.dart';
 
-/// Player-controlled interceptor jet with smooth banking visuals, forgiving
-/// inner hitbox, invulnerability shimmer, and continuous fuel-depot detection.
+/// Player-controlled retro interceptor jet anchored at the bottom of the fixed
+/// 360x640 viewport with forgiving inner hitbox and banking animations.
 class PlayerJetComponent extends PositionComponent
     with HasGameReference<CanyonStrikeGame>, CollisionCallbacks {
   PlayerJetComponent()
@@ -18,10 +18,10 @@ class PlayerJetComponent extends PositionComponent
           priority: 20,
         );
 
-  static const double _hitboxInsetX = 6.0;
-  static const double _hitboxInsetY = 5.0;
-  static const double _hitboxWidth = 24.0;
-  static const double _hitboxHeight = 28.0;
+  static const double _hitboxInsetX = 9.0;
+  static const double _hitboxInsetY = 8.0;
+  static const double _hitboxWidth = 30.0;
+  static const double _hitboxHeight = 34.0;
 
   double bank = 0.0;
   double _targetBank = 0.0;
@@ -30,10 +30,11 @@ class PlayerJetComponent extends PositionComponent
 
   bool get isInvulnerable => _invulnerableTimer > 0.0;
 
-  /// World-space AABB matching the slightly forgiving inner hitbox.
+  /// Canyon **world-space** AABB matching the slightly forgiving inner hitbox.
   Rect get terrainHitboxWorldRect {
     final originX = position.x - (size.x * 0.5) + _hitboxInsetX;
-    final originY = position.y - (size.y * 0.5) + _hitboxInsetY;
+    final originY =
+        game.screenToWorldY(position.y) - (size.y * 0.5) + _hitboxInsetY;
     return Rect.fromLTWH(originX, originY, _hitboxWidth, _hitboxHeight);
   }
 

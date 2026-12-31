@@ -9,30 +9,40 @@ import '../rendering/pixel_art_painter.dart';
 import 'player_jet_component.dart';
 import 'projectile_component.dart';
 
-/// Floating river fuel depot that refills player fuel on overlap or awards
-/// bonus points when destroyed by plasma bolts.
+/// Floating river fuel depot anchored to canyon [worldY] that refills player
+/// fuel on overlap or awards bonus points when shot.
 class FuelDepotComponent extends PositionComponent
     with HasGameReference<CanyonStrikeGame>, CollisionCallbacks {
-  FuelDepotComponent({required Vector2 startPosition})
-      : super(
-          position: startPosition,
-          size: Vector2(32.0, 46.0),
+  FuelDepotComponent({
+    required double startX,
+    required this.worldY,
+    required double initialScreenY,
+  }) : super(
+          position: Vector2(startX, initialScreenY),
+          size: Vector2(38.0, 52.0),
           anchor: Anchor.center,
           priority: 8,
         );
 
-  factory FuelDepotComponent.fromDescriptor(SpawnDescriptor descriptor) {
+  factory FuelDepotComponent.fromDescriptor(
+    SpawnDescriptor descriptor, {
+    required double initialScreenY,
+  }) {
     return FuelDepotComponent(
-      startPosition: Vector2(descriptor.x, descriptor.worldY),
+      startX: descriptor.x,
+      worldY: descriptor.worldY,
+      initialScreenY: initialScreenY,
     );
   }
 
+  final double worldY;
   double _pulsePhase = 0.0;
   bool _destroyed = false;
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
+    position.y = game.worldToScreenY(worldY);
     await add(RectangleHitbox());
   }
 
@@ -42,7 +52,9 @@ class FuelDepotComponent extends PositionComponent
     if (isRemoved || isRemoving || _destroyed) return;
     if (game.phase != GamePhase.playing) return;
 
-    if (position.y > game.cameraBottomY + 120.0) {
+    position.y = game.worldToScreenY(worldY);
+
+    if (position.y > kWorldHeight + 120.0) {
       removeFromParent();
       return;
     }

@@ -522,55 +522,69 @@ class _RetroTopHud extends StatelessWidget {
                   ),
                   const SizedBox(width: 5),
                   const Text(
-                    'YAKIT',
+                    'E',
                     style: TextStyle(
-                      color: RetroColors.textSecondary,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.7,
+                      color: RetroColors.crimsonAlert,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w900,
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 5),
                   Expanded(
                     child: Container(
-                      height: 10,
+                      height: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 2,
+                        vertical: 2,
+                      ),
                       decoration: BoxDecoration(
                         color: RetroColors.surfaceContainer,
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(4),
                         border: Border.all(
                           color: hud.isRefueling
                               ? RetroColors.neonCyan
                               : RetroColors.borderSubtle,
-                          width: 1,
+                          width: 1.2,
                         ),
                       ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(5),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: FractionallySizedBox(
-                            widthFactor: fuelRatio,
+                      child: Row(
+                        children: List<Widget>.generate(12, (index) {
+                          final threshold = (index + 1) / 12.0;
+                          final filled = fuelRatio >= (threshold - 0.04);
+                          final Color cellColor;
+                          if (!filled) {
+                            cellColor = const Color.fromRGBO(15, 23, 42, 0.85);
+                          } else if (hud.isRefueling) {
+                            cellColor = RetroColors.neonCyan;
+                          } else if (index < 3) {
+                            cellColor = hud.isFuelLow
+                                ? barColor
+                                : RetroColors.crimsonAlert;
+                          } else if (index < 6) {
+                            cellColor = RetroColors.amberGold;
+                          } else {
+                            cellColor = RetroColors.emeraldFuel;
+                          }
+                          return Expanded(
                             child: Container(
+                              margin: const EdgeInsets.symmetric(horizontal: 1),
                               decoration: BoxDecoration(
-                                color: barColor,
-                                boxShadow: hud.isRefueling
-                                    ? const <BoxShadow>[
-                                        BoxShadow(
-                                          color: Color.fromRGBO(
-                                            34,
-                                            211,
-                                            238,
-                                            0.65,
-                                          ),
-                                          blurRadius: 8,
-                                        ),
-                                      ]
-                                    : null,
+                                color: cellColor,
+                                borderRadius: BorderRadius.circular(1),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        }),
                       ),
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  const Text(
+                    'F',
+                    style: TextStyle(
+                      color: RetroColors.emeraldFuel,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w900,
                     ),
                   ),
                   if (hud.isRefueling) ...<Widget>[
