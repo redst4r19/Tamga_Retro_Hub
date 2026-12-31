@@ -759,19 +759,7 @@ abstract final class CanyonArtPainter {
   }
 
   /// Crisp retro bright yellow-white laser bolt with orange tail pixel.
-  static void drawSpeedPackage(
-  Canvas canvas,
-  Size size, {
-  required double pulsePhase,
-}) {
-  CanyonArtPainter.drawSpeedPackage(
-    canvas,
-    size,
-    pulsePhase: pulsePhase,
-  );
-}
-
-void drawPlasmaBolt(Canvas canvas, Size size) {
+  static void drawPlasmaBolt(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
     final cached = CanyonSpriteCache.get('bolt');
     if (cached != null) {

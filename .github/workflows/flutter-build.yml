@@ -84,7 +84,19 @@ jobs:
         run: flutter pub get
 
       - name: Analyze Dart code
-        run: flutter analyze --no-fatal-infos
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p diagnostics
+          if ! flutter analyze --no-fatal-infos 2>&1 | tee diagnostics/flutter-analyze.log; then
+            SUMMARY=$(grep -E 'error •|warning •' diagnostics/flutter-analyze.log | tail -n 20 || true)
+            if [ -z "$SUMMARY" ]; then
+              SUMMARY=$(tail -n 20 diagnostics/flutter-analyze.log)
+            fi
+            ESCAPED=$(printf '%s' "$SUMMARY" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=Flutter analyze failed::${ESCAPED}"
+            exit 1
+          fi
 
       - name: Run Flutter test suite
         shell: bash
