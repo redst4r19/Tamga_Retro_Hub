@@ -70,9 +70,8 @@ class PlayerJetComponent extends PositionComponent
     super.update(dt);
     if (game.phase != GamePhase.playing) return;
 
-    final thrusterRate = game.speedMode == SpeedMode.boost
-        ? 28.0
-        : (game.speedMode == SpeedMode.slow ? 14.0 : 20.0);
+    final thrusterRate =
+        16.0 + ((game.currentScrollSpeed - kBaseScrollSpeed) * 0.08);
     _thrusterPhase += dt * thrusterRate;
 
     // Smoothly approach target bank then spring back toward level flight.

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flame/components.dart';
@@ -15,26 +16,29 @@ import 'components/fuel_depot_component.dart';
 import 'components/player_jet_component.dart';
 import 'components/projectile_component.dart';
 import 'level/canyon_generator.dart';
+import 'rendering/pixel_art_painter.dart';
 
 /// Core Flame game engine for Canyon Wing (Vadi Akıncısı).
 ///
-/// Uses a **fixed screen-space** 360x640 virtual portrait viewport anchored at
-/// `(0, 0)`. The camera viewfinder NEVER moves; instead, the procedural river
-/// world scrolls downward past the stationary bottom-anchored player jet via
-/// [worldToScreenY] and [screenToWorldY].
+/// Features:
+/// - Fixed screen-space 360x640 viewport anchored at `(0, 0)` (player locked at
+///   [kPlayerFixedY] at the bottom of the screen).
+/// - Always-on automatic retro fire with steering-guided bullet curve ("falso").
+/// - Automatic level-based multi-bullet progression (10, 25, 50, 100, 200, ...).
+/// - Gentle automatic progressive scrolling speed scaled by sector.
 class CanyonStrikeGame extends FlameGame
     with HasCollisionDetection, KeyboardEvents {
   CanyonStrikeGame({
     required SoundManager soundManager,
     required int initialHighScore,
-    required bool initialAutoFire,
     required double dragSensitivity,
+    int initialSector = 1,
     this.onExitRequested,
     int? seed,
   })  : _soundManager = soundManager,
         _highScore = initialHighScore,
-        _autoFire = initialAutoFire,
         _dragSensitivity = dragSensitivity.clamp(0.5, 2.5).toDouble(),
+        _initialSector = initialSector < 1 ? 1 : initialSector,
         _initialSeed = seed,
         _runSeed = seed ?? (DateTime.now().microsecondsSinceEpoch & 0x7FFFFFFF),
         super(
@@ -47,8 +51,8 @@ class CanyonStrikeGame extends FlameGame
     hudState = ValueNotifier<CanyonHudState>(
       CanyonHudState.initial(
         highScore: initialHighScore,
-        autoFire: initialAutoFire,
         sfxEnabled: soundManager.sfxEnabled,
+        sector: _initialSector,
       ),
     );
   }
@@ -56,6 +60,7 @@ class CanyonStrikeGame extends FlameGame
   final SoundManager _soundManager;
   final VoidCallback? onExitRequested;
   final int? _initialSeed;
+  final int _initialSector;
 
   late final ValueNotifier<CanyonHudState> hudState;
   late final CanyonGenerator generator;
@@ -66,7 +71,6 @@ class CanyonStrikeGame extends FlameGame
 
   int _runSeed;
   GamePhase _phase = GamePhase.playing;
-  SpeedMode _speedMode = SpeedMode.cruise;
 
   int _score = 0;
   int _highScore;
@@ -77,7 +81,6 @@ class CanyonStrikeGame extends FlameGame
 
   double _fuel = kMaxFuel;
   bool _refuelingThisFrame = false;
-  bool _autoFire;
   double _dragSensitivity;
 
   // World-space Y currently aligned with the TOP of the fixed 640px screen.
@@ -85,10 +88,8 @@ class CanyonStrikeGame extends FlameGame
   double _cameraTopY = -kWorldHeight;
   double _checkpointY = 0.0;
 
-  // Combat & input flags.
+  // Always-on automatic fire cooldown & steering flags.
   double _fireCooldown = 0.0;
-  bool _manualFiring = false;
-  bool _spacePressed = false;
   bool _moveLeftPressed = false;
   bool _moveRightPressed = false;
 
@@ -99,12 +100,18 @@ class CanyonStrikeGame extends FlameGame
 
   // Public read-only accessors for Flame components, overlays, and tests.
   GamePhase get phase => _phase;
-  SpeedMode get speedMode => _speedMode;
+  int get sector => _sector;
   double get cameraTopY => _cameraTopY;
   double get cameraBottomY => _cameraTopY + kWorldHeight;
-  double get currentScrollSpeed => _speedMode.speedForSector(_sector);
+  double get currentScrollSpeed => scrollSpeedForSector(_sector);
+  int get currentBulletCount => bulletCountForSector(_sector);
   double get playerScreenY => _worldReady ? _player.position.y : kPlayerFixedY;
   double get playerWorldY => screenToWorldY(playerScreenY);
+
+  /// Active flying player bolts (used by tests & diagnostics).
+  List<PlayerBoltComponent> get activeBolts => _worldReady
+      ? world.children.whereType<PlayerBoltComponent>().toList(growable: false)
+      : const <PlayerBoltComponent>[];
 
   /// Converts a canyon world-space Y coordinate into fixed screen-space Y.
   double worldToScreenY(double worldY) => worldY - _cameraTopY;
@@ -120,6 +127,7 @@ class CanyonStrikeGame extends FlameGame
     await super.onLoad();
     camera.viewfinder.anchor = Anchor.topLeft;
     camera.viewfinder.position = Vector2.zero();
+    unawaited(CanyonSpriteCache.warmUp());
     await _setupRun(freshSeed: false);
   }
 
@@ -131,17 +139,14 @@ class CanyonStrikeGame extends FlameGame
     }
 
     _phase = GamePhase.playing;
-    _speedMode = SpeedMode.cruise;
     _score = 0;
     _isNewHighScore = false;
     _lives = kStartingLives;
-    _sector = 1;
+    _sector = _initialSector;
     _nextExtraLifeScore = kExtraLifeInterval;
     _fuel = kMaxFuel;
     _refuelingThisFrame = false;
-    _fireCooldown = 0.0;
-    _manualFiring = false;
-    _spacePressed = false;
+    _fireCooldown = 0.08;
     _moveLeftPressed = false;
     _moveRightPressed = false;
 
@@ -150,7 +155,6 @@ class CanyonStrikeGame extends FlameGame
     _retainedSpawns.clear();
     _destroyedBridgeIds.clear();
 
-    // Camera stays permanently locked to screen origin (0, 0).
     camera.viewfinder.anchor = Anchor.topLeft;
     camera.viewfinder.position = Vector2.zero();
 
@@ -236,7 +240,6 @@ class CanyonStrikeGame extends FlameGame
     }
 
     if (_phase != GamePhase.playing) {
-      // Allow explosions and floating labels to finish animating on game over.
       super.update(clampedDt);
       return;
     }
@@ -264,11 +267,11 @@ class CanyonStrikeGame extends FlameGame
     generator.pruneBelow(pruneLimitY);
     _retainedSpawns.removeWhere((item) => item.worldY > pruneLimitY);
 
-    // 5. Handle weapon firing (auto-fire or manual hold).
+    // 5. Always-on calm automatic weapon firing.
     if (_fireCooldown > 0.0) {
       _fireCooldown = math.max(0.0, _fireCooldown - clampedDt);
     }
-    if ((_autoFire || _manualFiring || _spacePressed) && _fireCooldown <= 0.0) {
+    if (_fireCooldown <= 0.0) {
       _firePlayerBolt();
     }
 
@@ -276,7 +279,6 @@ class CanyonStrikeGame extends FlameGame
     _refuelingThisFrame = false;
     super.update(clampedDt);
 
-    // Player may have died inside a collision callback during super.update.
     if (_phase != GamePhase.playing) {
       return;
     }
@@ -302,7 +304,7 @@ class CanyonStrikeGame extends FlameGame
           .toDouble();
       _soundManager.playRefuel();
     } else {
-      _fuel = (_fuel - _speedMode.fuelDrainPerSecond * clampedDt)
+      _fuel = (_fuel - kFuelDrainPerSecond * clampedDt)
           .clamp(0.0, kMaxFuel)
           .toDouble();
     }
@@ -321,24 +323,51 @@ class CanyonStrikeGame extends FlameGame
   void _movePlayerHorizontally(double dx, {double? bankFromDirection}) {
     const minX = kPlayerWidth * 0.5;
     const maxX = kWorldWidth - (kPlayerWidth * 0.5);
-    _player.position.x = (_player.position.x + dx).clamp(minX, maxX).toDouble();
+    final oldX = _player.position.x;
+    final nextX = (oldX + dx).clamp(minX, maxX).toDouble();
+    final appliedDx = nextX - oldX;
+    _player.position.x = nextX;
+
     if (bankFromDirection != null) {
       _player.setDirectionalBank(bankFromDirection);
     } else {
       _player.applyBankImpulse(dx);
     }
+
+    // Curve ("falso") all active flying bullets smoothly with player steering!
+    if (appliedDx.abs() > 0.01) {
+      for (final bolt in world.children.whereType<PlayerBoltComponent>()) {
+        if (!bolt.isRemoved && !bolt.isRemoving) {
+          bolt.applyCurveImpulse(appliedDx);
+        }
+      }
+    }
   }
 
   void _firePlayerBolt() {
     _fireCooldown = kPlayerFireCooldown;
-    world.add(
-      PlayerBoltComponent(
-        startPosition: Vector2(
-          _player.position.x,
-          _player.position.y - (_player.size.y * 0.50),
-        ),
-      ),
-    );
+    final count = currentBulletCount;
+    final originX = _player.position.x;
+    final originY = _player.position.y - (_player.size.y * 0.50);
+
+    if (count == 1) {
+      world.add(PlayerBoltComponent(startPosition: Vector2(originX, originY)));
+    } else {
+      final halfSpan = math.min(20.0, (count - 1) * 9.0);
+      final step = (halfSpan * 2.0) / (count - 1);
+      for (var i = 0; i < count; i++) {
+        final offsetX = -halfSpan + (i * step);
+        final norm = halfSpan > 0 ? (offsetX / halfSpan) : 0.0;
+        // Subtle outward fan on higher multi-bullet tiers (very gentle).
+        final fanVel = count >= 5 ? (norm * 24.0) : 0.0;
+        world.add(
+          PlayerBoltComponent(
+            startPosition: Vector2(originX + offsetX, originY),
+            initialLateralVelocity: fanVel,
+          ),
+        );
+      }
+    }
     _soundManager.playFire();
   }
 
@@ -363,9 +392,9 @@ class CanyonStrikeGame extends FlameGame
   void spawnFloatingLabel(
     String text,
     Vector2 screenPosition, {
-    int red = 251,
-    int green = 191,
-    int blue = 36,
+    int red = 250,
+    int green = 204,
+    int blue = 21,
     double fontSize = 13.0,
     double duration = 0.95,
   }) {
@@ -382,7 +411,7 @@ class CanyonStrikeGame extends FlameGame
     );
   }
 
-  /// Handles enemy destruction by a player plasma bolt.
+  /// Handles enemy destruction by a player bolt.
   void onEnemyDestroyed(EnemyComponent enemy) {
     final points = enemy.scoreValue;
     _addScore(points);
@@ -392,7 +421,7 @@ class CanyonStrikeGame extends FlameGame
     _emitHud();
   }
 
-  /// Handles fuel depot destruction by a player plasma bolt.
+  /// Handles fuel depot destruction by a player bolt.
   void onFuelDepotDestroyed(Vector2 screenPosition) {
     _addScore(kScoreFuelDestroy);
     spawnExplosion(screenPosition, big: true);
@@ -419,15 +448,15 @@ class CanyonStrikeGame extends FlameGame
     final points = kScoreBridgeBase + (bridge.sector * kScoreBridgeSectorBonus);
     _addScore(points);
 
-    // Chained multi-explosion across the span in screen space.
     final center = bridge.position.clone();
     final spread = bridge.size.x * 0.30;
     spawnExplosion(Vector2(center.x - spread, center.y));
     spawnExplosion(center, big: true);
     spawnExplosion(Vector2(center.x + spread, center.y));
 
+    final previousBullets = bulletCountForSector(_sector);
     _sector = bridge.sector + 1;
-    // Save checkpoint in canyon WORLD coordinates so respawn aligns cleanly.
+    final newBullets = bulletCountForSector(_sector);
     _checkpointY = bridge.worldY;
 
     spawnFloatingLabel(
@@ -448,6 +477,18 @@ class CanyonStrikeGame extends FlameGame
       fontSize: 18.0,
       duration: 1.55,
     );
+
+    if (newBullets > previousBullets) {
+      spawnFloatingLabel(
+        '+1 MERMİ! (x$newBullets)',
+        Vector2(kWorldWidth * 0.5, center.y - 68.0),
+        red: 16,
+        green: 185,
+        blue: 129,
+        fontSize: 16.0,
+        duration: 1.85,
+      );
+    }
 
     _soundManager.playCheckpoint();
     _emitHud();
@@ -480,8 +521,6 @@ class CanyonStrikeGame extends FlameGame
       _lives = 0;
       _phase = GamePhase.gameOver;
       _refuelingThisFrame = false;
-      _manualFiring = false;
-      _spacePressed = false;
       _moveLeftPressed = false;
       _moveRightPressed = false;
       if (!_player.isRemoved && !_player.isRemoving) {
@@ -496,7 +535,6 @@ class CanyonStrikeGame extends FlameGame
   }
 
   void _respawnAtCheckpoint() {
-    _speedMode = SpeedMode.cruise;
     _fuel = kMaxFuel;
     _refuelingThisFrame = false;
     _fireCooldown = 0.25;
@@ -507,7 +545,6 @@ class CanyonStrikeGame extends FlameGame
       _cameraTopY = (_checkpointY - 96.0) - kPlayerFixedY;
     }
 
-    // Keep camera locked at screen origin.
     camera.viewfinder.position = Vector2.zero();
 
     generator.generateUpTo(_cameraTopY - kWorldHeight);
@@ -520,8 +557,6 @@ class CanyonStrikeGame extends FlameGame
     _player.bank = 0.0;
     _player.setInvulnerable(kRespawnInvulnerabilitySeconds);
 
-    // Clear active hazards & bolts, then restore retained sector entities
-    // safely ahead of the respawn point so fuel depots and bridges stay intact.
     final toRemove = world.children
         .where(
           (c) =>
@@ -546,7 +581,6 @@ class CanyonStrikeGame extends FlameGame
           _spawnComponentForDescriptor(descriptor);
         }
       } else {
-        // Keep immediate zone around respawn clear of enemies.
         if (descriptor.worldY < respawnWorldY - 240.0) {
           _spawnComponentForDescriptor(descriptor);
         }
@@ -598,24 +632,6 @@ class CanyonStrikeGame extends FlameGame
     _movePlayerHorizontally(scaledDx);
   }
 
-  /// Selects active throttle tier (`slow`, `cruise`, or `boost`).
-  void setThrottle(SpeedMode mode) {
-    if (_speedMode == mode) return;
-    _speedMode = mode;
-    _emitHud();
-  }
-
-  /// Sets manual fire hold state (from on-screen Fire button).
-  void setManualFiring(bool firing) {
-    _manualFiring = firing;
-  }
-
-  /// Toggles continuous auto-fire mode.
-  void toggleAutoFire() {
-    _autoFire = !_autoFire;
-    _emitHud();
-  }
-
   /// Toggles sound effects enabled state.
   void toggleSfx() {
     _soundManager.sfxEnabled = !_soundManager.sfxEnabled;
@@ -625,14 +641,10 @@ class CanyonStrikeGame extends FlameGame
   /// Synchronizes live player settings from Riverpod into the active game.
   void syncSettings({
     bool? sfxEnabled,
-    bool? autoFire,
     double? dragSensitivity,
   }) {
     if (sfxEnabled != null) {
       _soundManager.sfxEnabled = sfxEnabled;
-    }
-    if (autoFire != null) {
-      _autoFire = autoFire;
     }
     if (dragSensitivity != null) {
       _dragSensitivity = dragSensitivity.clamp(0.5, 2.5).toDouble();
@@ -652,8 +664,6 @@ class CanyonStrikeGame extends FlameGame
   void pauseGame() {
     if (_phase != GamePhase.playing) return;
     _phase = GamePhase.paused;
-    _manualFiring = false;
-    _spacePressed = false;
     _moveLeftPressed = false;
     _moveRightPressed = false;
     _emitHud();
@@ -686,7 +696,6 @@ class CanyonStrikeGame extends FlameGame
     KeyEvent event,
     Set<LogicalKeyboardKey> keysPressed,
   ) {
-    // Never steal keyboard input while typing pilot callsign on Game Over.
     if (_phase == GamePhase.gameOver) {
       return KeyEventResult.ignored;
     }
@@ -720,33 +729,6 @@ class CanyonStrikeGame extends FlameGame
       return KeyEventResult.handled;
     }
 
-    if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.keyW) {
-      if (isDown && !isRepeat && _phase == GamePhase.playing) {
-        if (_speedMode == SpeedMode.slow) {
-          setThrottle(SpeedMode.cruise);
-        } else if (_speedMode == SpeedMode.cruise) {
-          setThrottle(SpeedMode.boost);
-        }
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.arrowDown || key == LogicalKeyboardKey.keyS) {
-      if (isDown && !isRepeat && _phase == GamePhase.playing) {
-        if (_speedMode == SpeedMode.boost) {
-          setThrottle(SpeedMode.cruise);
-        } else if (_speedMode == SpeedMode.cruise) {
-          setThrottle(SpeedMode.slow);
-        }
-      }
-      return KeyEventResult.handled;
-    }
-
-    if (key == LogicalKeyboardKey.space) {
-      _spacePressed = keysPressed.contains(LogicalKeyboardKey.space);
-      return KeyEventResult.handled;
-    }
-
     return KeyEventResult.ignored;
   }
 
@@ -758,10 +740,9 @@ class CanyonStrikeGame extends FlameGame
       fuel: _fuel,
       lives: _lives,
       sector: _sector,
-      speedMode: _speedMode,
+      bulletCount: currentBulletCount,
       isRefueling: _refuelingThisFrame,
       isFuelLow: _fuel < kLowFuelThreshold && _fuel > 0.0,
-      autoFire: _autoFire,
       sfxEnabled: _soundManager.sfxEnabled,
       isNewHighScore: _isNewHighScore,
     );

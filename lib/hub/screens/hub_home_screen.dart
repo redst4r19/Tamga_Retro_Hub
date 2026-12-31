@@ -751,29 +751,6 @@ class _HubSettingsSheet extends ConsumerWidget {
                 }
               },
             ),
-            const Divider(height: 12),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text(
-                'Otomatik Ateş (Auto-Fire)',
-                style: TextStyle(
-                  color: RetroColors.textPrimary,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              subtitle: const Text(
-                'Uçuş sırasında plazma toplarını sürekli ateşle',
-                style: TextStyle(
-                  color: RetroColors.textMuted,
-                  fontSize: 12,
-                ),
-              ),
-              value: settings.autoFire,
-              onChanged: (enabled) async {
-                ref.read(soundManagerProvider).playClick();
-                await notifier.setAutoFire(enabled);
-              },
-            ),
             const Divider(height: 16),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,

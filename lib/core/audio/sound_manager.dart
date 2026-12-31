@@ -5,7 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../storage/local_score_repository.dart';
 
-/// Rate-limited, test-safe audio facade over [FlameAudio].
+/// Rate-limited, pooled, test-safe audio facade over [FlameAudio].
+///
+/// Pre-allocates [AudioPool] instances during [preload] so rapid gameplay SFX
+/// (shots, explosions, refueling) trigger with zero per-call player allocation
+/// stutter on Android devices.
 class SoundManager {
   SoundManager({
     bool enabled = true,
@@ -34,11 +38,22 @@ class SoundManager {
   ];
 
   static const Map<String, int> _minIntervalMs = <String, int>{
-    fire: 70,
+    fire: 110,
     refuel: 260,
     fuelLow: 900,
-    explosion: 60,
+    explosion: 70,
     uiClick: 40,
+  };
+
+  static const Map<String, ({int minPlayers, int maxPlayers})> _poolConfig =
+      <String, ({int minPlayers, int maxPlayers})>{
+    fire: (minPlayers: 1, maxPlayers: 3),
+    explosion: (minPlayers: 1, maxPlayers: 3),
+    refuel: (minPlayers: 1, maxPlayers: 2),
+    fuelLow: (minPlayers: 1, maxPlayers: 1),
+    checkpoint: (minPlayers: 1, maxPlayers: 1),
+    uiClick: (minPlayers: 1, maxPlayers: 2),
+    gameOver: (minPlayers: 1, maxPlayers: 1),
   };
 
   bool _sfxEnabled;
@@ -46,6 +61,7 @@ class SoundManager {
   final DateTime Function() _clock;
   bool _preloaded = false;
   final Map<String, int> _lastPlayedMs = <String, int>{};
+  final Map<String, AudioPool> _pools = <String, AudioPool>{};
 
   bool get sfxEnabled => _sfxEnabled;
 
@@ -55,12 +71,24 @@ class SoundManager {
 
   bool get isPreloaded => _preloaded;
 
-  /// Preloads all SFX assets into the Flame audio cache.
+  /// Preloads all SFX assets and initializes low-latency [AudioPool]s.
   /// Silently ignores platform plugin errors in headless test environments.
   Future<void> preload() async {
     if (_testMode || _preloaded) return;
     try {
       await FlameAudio.audioCache.loadAll(allAssets);
+      for (final asset in allAssets) {
+        final cfg = _poolConfig[asset] ?? (minPlayers: 1, maxPlayers: 1);
+        try {
+          _pools[asset] = await FlameAudio.createPool(
+            asset,
+            minPlayers: cfg.minPlayers,
+            maxPlayers: cfg.maxPlayers,
+          );
+        } catch (_) {
+          // Leave asset unpooled; _playSafe falls back cleanly.
+        }
+      }
       _preloaded = true;
     } catch (_) {
       // Ignore audio plugin errors on unsupported/headless platforms.
@@ -90,19 +118,24 @@ class SoundManager {
 
   Future<void> _playSafe(String asset, double volume) async {
     try {
-      await FlameAudio.play(asset, volume: volume);
+      final pool = _pools[asset];
+      if (pool != null) {
+        await pool.start(volume: volume);
+      } else {
+        await FlameAudio.play(asset, volume: volume);
+      }
     } catch (_) {
       // Ignore playback errors in tests or headless environments.
     }
   }
 
-  void playFire() => play(fire, volume: 0.65);
+  void playFire() => play(fire, volume: 0.55);
 
-  void playExplosion() => play(explosion, volume: 0.85);
+  void playExplosion() => play(explosion, volume: 0.80);
 
-  void playRefuel() => play(refuel, volume: 0.70);
+  void playRefuel() => play(refuel, volume: 0.65);
 
-  void playFuelLow() => play(fuelLow, volume: 0.75);
+  void playFuelLow() => play(fuelLow, volume: 0.70);
 
   void playCheckpoint() => play(checkpoint, volume: 0.80);
 

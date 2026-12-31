@@ -44,7 +44,7 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 650),
-    )..repeat(reverse: true);
+    );
 
     final settings = ref.read(playerSettingsProvider);
     _callsignController = TextEditingController(text: settings.playerCallsign);
@@ -58,7 +58,6 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
     _game = CanyonStrikeGame(
       soundManager: soundManager,
       initialHighScore: initialHighScore,
-      initialAutoFire: settings.autoFire,
       dragSensitivity: settings.dragSensitivity,
       onExitRequested: () {
         if (mounted) {
@@ -66,6 +65,21 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
         }
       },
     );
+
+    _game.hudState.addListener(_syncPulseAnimation);
+  }
+
+  void _syncPulseAnimation() {
+    final hud = _game.hudState.value;
+    final shouldPulse =
+        hud.isFuelLow || (hud.phase == GamePhase.gameOver && hud.isNewHighScore);
+    if (shouldPulse && !_pulseController.isAnimating) {
+      _pulseController.repeat(reverse: true);
+    } else if (!shouldPulse && _pulseController.isAnimating) {
+      _pulseController
+        ..stop()
+        ..value = 0.0;
+    }
   }
 
   @override
@@ -81,6 +95,7 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _game.hudState.removeListener(_syncPulseAnimation);
     _game.pauseEngine();
     _game.hudState.dispose();
     _pulseController.dispose();
@@ -187,7 +202,6 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
     ref.listen<PlayerSettings>(playerSettingsProvider, (_, next) {
       _game.syncSettings(
         sfxEnabled: next.sfxEnabled,
-        autoFire: next.autoFire,
         dragSensitivity: next.dragSensitivity,
       );
     });
@@ -203,152 +217,126 @@ class _CanyonStrikeScreenState extends ConsumerState<CanyonStrikeScreen>
       },
     );
 
-    return ValueListenableBuilder<CanyonHudState>(
-      valueListenable: _game.hudState,
-      builder: (context, hud, _) {
-        return PopScope(
-          canPop: hud.phase != GamePhase.playing,
-          onPopInvokedWithResult: (bool didPop, Object? _) {
-            if (!didPop && _game.phase == GamePhase.playing) {
-              _game.pauseGame();
-            }
-          },
-          child: Scaffold(
-            backgroundColor: RetroColors.background,
-            resizeToAvoidBottomInset: true,
-            body: Stack(
-              fit: StackFit.expand,
-              children: <Widget>[
-                // 1. Flame viewport with exact virtual-scale 1:1 touch drag steering.
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final scale = math.min(
-                      constraints.maxWidth / kWorldWidth,
-                      constraints.maxHeight / kWorldHeight,
-                    );
-                    final safeScale = scale > 0.01 ? scale : 1.0;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (bool didPop, Object? _) {
+        if (didPop) return;
+        if (_game.phase == GamePhase.playing) {
+          _game.pauseGame();
+        } else {
+          _exitToHub();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: RetroColors.background,
+        resizeToAvoidBottomInset: true,
+        body: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            // 1. RepaintBoundary-isolated Flame viewport kept OUTSIDE HUD
+            //    ValueListenableBuilder so HUD updates NEVER rebuild GameWidget!
+            RepaintBoundary(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final scale = math.min(
+                    constraints.maxWidth / kWorldWidth,
+                    constraints.maxHeight / kWorldHeight,
+                  );
+                  final safeScale = scale > 0.01 ? scale : 1.0;
 
-                    return Listener(
-                      behavior: HitTestBehavior.opaque,
-                      onPointerDown: (event) {
-                        if (hud.phase != GamePhase.playing) return;
-                        _activeDragPointer ??= event.pointer;
-                      },
-                      onPointerMove: (event) {
-                        if (hud.phase != GamePhase.playing) return;
-                        if (event.pointer != _activeDragPointer) return;
-                        final worldDx = event.delta.dx / safeScale;
-                        _game.applyHorizontalDrag(worldDx);
-                      },
-                      onPointerUp: (event) {
-                        if (event.pointer == _activeDragPointer) {
-                          _activeDragPointer = null;
-                        }
-                      },
-                      onPointerCancel: (event) {
-                        if (event.pointer == _activeDragPointer) {
-                          _activeDragPointer = null;
-                        }
-                      },
-                      child: GameWidget<CanyonStrikeGame>(game: _game),
-                    );
-                  },
-                ),
-
-                // 2. Top retro HUD bar (score, high score, sector, lives, fuel, pause).
-                SafeArea(
-                  child: Column(
-                    children: <Widget>[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
-                        child: _RetroTopHud(
-                          hud: hud,
-                          pulseAnimation: _pulseController,
-                          onPause: () {
-                            ref.read(soundManagerProvider).playClick();
-                            _game.pauseGame();
-                          },
-                        ),
-                      ),
-                      const Spacer(),
-                      // 3. Bottom compact ergonomic touch control bar.
-                      if (hud.phase == GamePhase.playing)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                          child: _BottomTouchControls(
-                            hud: hud,
-                            onSpeedSelected: (mode) {
-                              ref.read(soundManagerProvider).playClick();
-                              _game.setThrottle(mode);
-                            },
-                            onToggleAutoFire: () {
-                              ref.read(soundManagerProvider).playClick();
-                              final nextAuto = !hud.autoFire;
-                              _game.syncSettings(autoFire: nextAuto);
-                              unawaited(
-                                ref
-                                    .read(playerSettingsProvider.notifier)
-                                    .setAutoFire(nextAuto),
-                              );
-                            },
-                            onManualFireChanged: _game.setManualFiring,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-
-                // 4. Pause Overlay.
-                if (hud.phase == GamePhase.paused)
-                  _PauseOverlay(
-                    hud: hud,
-                    onResume: () {
-                      ref.read(soundManagerProvider).playClick();
-                      _game.resumeGame();
+                  return Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: (event) {
+                      if (_game.phase != GamePhase.playing) return;
+                      _activeDragPointer ??= event.pointer;
                     },
-                    onToggleSfx: (enabled) {
-                      _game.syncSettings(sfxEnabled: enabled);
-                      unawaited(
-                        ref
-                            .read(playerSettingsProvider.notifier)
-                            .setSfxEnabled(enabled),
-                      );
-                      if (enabled) {
-                        ref.read(soundManagerProvider).playClick();
+                    onPointerMove: (event) {
+                      if (_game.phase != GamePhase.playing) return;
+                      if (event.pointer != _activeDragPointer) return;
+                      final worldDx = event.delta.dx / safeScale;
+                      _game.applyHorizontalDrag(worldDx);
+                    },
+                    onPointerUp: (event) {
+                      if (event.pointer == _activeDragPointer) {
+                        _activeDragPointer = null;
                       }
                     },
-                    onToggleAutoFire: (enabled) {
-                      ref.read(soundManagerProvider).playClick();
-                      _game.syncSettings(autoFire: enabled);
-                      unawaited(
-                        ref
-                            .read(playerSettingsProvider.notifier)
-                            .setAutoFire(enabled),
-                      );
+                    onPointerCancel: (event) {
+                      if (event.pointer == _activeDragPointer) {
+                        _activeDragPointer = null;
+                      }
                     },
-                    onRestart: _restartRun,
-                    onMainMenu: _exitToHub,
-                  ),
-
-                // 5. Game Over Overlay.
-                if (hud.phase == GamePhase.gameOver)
-                  _GameOverOverlay(
-                    hud: hud,
-                    countryCode: ref.watch(playerSettingsProvider).countryCode,
-                    pulseAnimation: _pulseController,
-                    callsignController: _callsignController,
-                    scoreSaved: _scoreSaved,
-                    savingScore: _savingScore,
-                    onSaveScore: () => _saveScore(hud),
-                    onPlayAgain: _restartRun,
-                    onLeaderboard: _openLeaderboard,
-                    onMainMenu: _exitToHub,
-                  ),
-              ],
+                    child: GameWidget<CanyonStrikeGame>(game: _game),
+                  );
+                },
+              ),
             ),
-          ),
-        );
-      },
+
+            // 2. Scoped HUD & overlay rebuilds driven by quantized hudState.
+            ValueListenableBuilder<CanyonHudState>(
+              valueListenable: _game.hudState,
+              builder: (context, hud, _) {
+                return Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    SafeArea(
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+                          child: _RetroTopHud(
+                            hud: hud,
+                            pulseAnimation: _pulseController,
+                            onPause: () {
+                              ref.read(soundManagerProvider).playClick();
+                              _game.pauseGame();
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (hud.phase == GamePhase.paused)
+                      _PauseOverlay(
+                        hud: hud,
+                        onResume: () {
+                          ref.read(soundManagerProvider).playClick();
+                          _game.resumeGame();
+                        },
+                        onToggleSfx: (enabled) {
+                          _game.syncSettings(sfxEnabled: enabled);
+                          unawaited(
+                            ref
+                                .read(playerSettingsProvider.notifier)
+                                .setSfxEnabled(enabled),
+                          );
+                          if (enabled) {
+                            ref.read(soundManagerProvider).playClick();
+                          }
+                        },
+                        onRestart: _restartRun,
+                        onMainMenu: _exitToHub,
+                      ),
+                    if (hud.phase == GamePhase.gameOver)
+                      _GameOverOverlay(
+                        hud: hud,
+                        countryCode:
+                            ref.watch(playerSettingsProvider).countryCode,
+                        pulseAnimation: _pulseController,
+                        callsignController: _callsignController,
+                        scoreSaved: _scoreSaved,
+                        savingScore: _savingScore,
+                        onSaveScore: () => _saveScore(hud),
+                        onPlayAgain: _restartRun,
+                        onLeaderboard: _openLeaderboard,
+                        onMainMenu: _exitToHub,
+                      ),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -431,7 +419,7 @@ class _RetroTopHud extends StatelessWidget {
                 ),
               ),
 
-              // Sector pill.
+              // Sector pill & active bullet tier badge.
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
@@ -451,6 +439,27 @@ class _RetroTopHud extends StatelessWidget {
                   ),
                 ),
               ),
+              if (hud.bulletCount > 1) ...<Widget>[
+                const SizedBox(width: 5),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color.fromRGBO(245, 158, 11, 0.20),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: const Color.fromRGBO(245, 158, 11, 0.65),
+                    ),
+                  ),
+                  child: Text(
+                    'x${hud.bulletCount}',
+                    style: const TextStyle(
+                      color: RetroColors.amberGlow,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 8),
 
               // Lives icon row.
@@ -661,209 +670,11 @@ class _RetroTopHud extends StatelessWidget {
   }
 }
 
-class _BottomTouchControls extends StatefulWidget {
-  const _BottomTouchControls({
-    required this.hud,
-    required this.onSpeedSelected,
-    required this.onToggleAutoFire,
-    required this.onManualFireChanged,
-  });
-
-  final CanyonHudState hud;
-  final ValueChanged<SpeedMode> onSpeedSelected;
-  final VoidCallback onToggleAutoFire;
-  final ValueChanged<bool> onManualFireChanged;
-
-  @override
-  State<_BottomTouchControls> createState() => _BottomTouchControlsState();
-}
-
-class _BottomTouchControlsState extends State<_BottomTouchControls> {
-  bool _fireHeld = false;
-
-  void _setFireHeld(bool held) {
-    if (_fireHeld == held) return;
-    setState(() {
-      _fireHeld = held;
-    });
-    widget.onManualFireChanged(held);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: const Color.fromRGBO(9, 16, 30, 0.78),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: const Color.fromRGBO(36, 53, 89, 0.85),
-          width: 1.1,
-        ),
-      ),
-      child: Row(
-        children: <Widget>[
-          // Speed mode selector pills.
-          Expanded(
-            child: Row(
-              children: <Widget>[
-                for (final mode in SpeedMode.values) ...<Widget>[
-                  Expanded(
-                    child: _SpeedPillButton(
-                      label: mode.label,
-                      selected: widget.hud.speedMode == mode,
-                      isBoost: mode == SpeedMode.boost,
-                      onTap: () => widget.onSpeedSelected(mode),
-                    ),
-                  ),
-                  if (mode != SpeedMode.boost) const SizedBox(width: 6),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 10),
-
-          // Compact OTO auto-fire toggle badge.
-          GestureDetector(
-            onTap: widget.onToggleAutoFire,
-            child: Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 9),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: widget.hud.autoFire
-                    ? const Color.fromRGBO(34, 211, 238, 0.20)
-                    : RetroColors.surfaceContainer,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: widget.hud.autoFire
-                      ? RetroColors.neonCyan
-                      : RetroColors.borderSubtle,
-                  width: 1.2,
-                ),
-              ),
-              child: Text(
-                'OTO',
-                style: TextStyle(
-                  color: widget.hud.autoFire
-                      ? RetroColors.neonCyan
-                      : RetroColors.textMuted,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 0.6,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 7),
-
-          // Press-and-hold tactical fire button.
-          Listener(
-            onPointerDown: (_) => _setFireHeld(true),
-            onPointerUp: (_) => _setFireHeld(false),
-            onPointerCancel: (_) => _setFireHeld(false),
-            child: Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              decoration: BoxDecoration(
-                color: _fireHeld
-                    ? RetroColors.amberGlow
-                    : const Color.fromRGBO(245, 158, 11, 0.22),
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: RetroColors.amberGold,
-                  width: 1.4,
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    Icons.bolt_rounded,
-                    size: 16,
-                    color: _fireHeld
-                        ? RetroColors.background
-                        : RetroColors.amberGlow,
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    'ATEŞ',
-                    style: TextStyle(
-                      color: _fireHeld
-                          ? RetroColors.background
-                          : RetroColors.amberGlow,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 0.7,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SpeedPillButton extends StatelessWidget {
-  const _SpeedPillButton({
-    required this.label,
-    required this.selected,
-    required this.isBoost,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final bool isBoost;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = isBoost ? RetroColors.amberGold : RetroColors.neonCyan;
-    final fill = selected
-        ? (isBoost
-            ? const Color.fromRGBO(245, 158, 11, 0.26)
-            : const Color.fromRGBO(34, 211, 238, 0.22))
-        : RetroColors.surfaceContainer;
-
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: 40,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: fill,
-          borderRadius: BorderRadius.circular(11),
-          border: Border.all(
-            color: selected ? accent : RetroColors.borderSubtle,
-            width: selected ? 1.4 : 1.0,
-          ),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: selected ? accent : RetroColors.textSecondary,
-            fontSize: 11,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 0.5,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _PauseOverlay extends StatelessWidget {
   const _PauseOverlay({
     required this.hud,
     required this.onResume,
     required this.onToggleSfx,
-    required this.onToggleAutoFire,
     required this.onRestart,
     required this.onMainMenu,
   });
@@ -871,7 +682,6 @@ class _PauseOverlay extends StatelessWidget {
   final CanyonHudState hud;
   final VoidCallback onResume;
   final ValueChanged<bool> onToggleSfx;
-  final ValueChanged<bool> onToggleAutoFire;
   final VoidCallback onRestart;
   final VoidCallback onMainMenu;
 
@@ -918,7 +728,7 @@ class _PauseOverlay extends StatelessWidget {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Sektör ${hud.sector} • Skor ${hud.score}',
+                      'Sektör ${hud.sector} • Skor ${hud.score} • Silah x${hud.bulletCount}',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: RetroColors.amberGlow,
@@ -943,38 +753,19 @@ class _PauseOverlay extends StatelessWidget {
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(color: RetroColors.borderSubtle),
                       ),
-                      child: Column(
-                        children: <Widget>[
-                          SwitchListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text(
-                              'Ses Efektleri (SFX)',
-                              style: TextStyle(
-                                color: RetroColors.textPrimary,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            value: hud.sfxEnabled,
-                            onChanged: onToggleSfx,
+                      child: SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Ses Efektleri (SFX)',
+                          style: TextStyle(
+                            color: RetroColors.textPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
                           ),
-                          const Divider(height: 1),
-                          SwitchListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text(
-                              'Otomatik Ateş',
-                              style: TextStyle(
-                                color: RetroColors.textPrimary,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            value: hud.autoFire,
-                            onChanged: onToggleAutoFire,
-                          ),
-                        ],
+                        ),
+                        value: hud.sfxEnabled,
+                        onChanged: onToggleSfx,
                       ),
                     ),
                     const SizedBox(height: 14),

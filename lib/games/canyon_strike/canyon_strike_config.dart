@@ -10,19 +10,14 @@ const double kWorldHeight = 640.0;
 /// Vertical height of a single procedural canyon terrain slice in world units.
 const double kSliceHeight = 32.0;
 
-/// Forward scrolling speed tiers (world units / second) — calm retro opening
-/// that accelerates gently through mid-game and sharply at high sectors.
-const double kSpeedSlow = 62.0;
-const double kSpeedCruise = 96.0;
-const double kSpeedBoost = 148.0;
-const double kSectorSpeedBonus = 8.0;
-const double kMaxSectorSpeedBonus = 155.0;
+/// Automatic forward scrolling speed curve (world units / second).
+/// Starts calm and ramps gently as the player clears sectors.
+const double kBaseScrollSpeed = 92.0;
+const double kMaxScrollSpeed = 265.0;
 
-/// Fuel system tuning (balanced for calmer opening speed).
+/// Fuel system tuning (balanced for automatic progressive speed).
 const double kMaxFuel = 100.0;
-const double kFuelDrainSlow = 2.6;
-const double kFuelDrainCruise = 3.8;
-const double kFuelDrainBoost = 5.6;
+const double kFuelDrainPerSecond = 3.6;
 const double kFuelRefillRate = 38.0;
 const double kLowFuelThreshold = 25.0;
 
@@ -47,85 +42,56 @@ const double kMinIslandSideClearance = 68.0;
 const double kOpeningSafeZoneHeight = 420.0;
 const double kEnemySafeZoneHeight = 360.0;
 
-/// Player & projectile constants.
+/// Player & weapon constants.
 const double kPlayerWidth = 48.0;
 const double kPlayerHeight = 50.0;
-const double kPlayerFixedY = 498.0;
+const double kPlayerFixedY = 545.0;
 const double kPlayerKeyboardSpeed = 235.0;
-const double kPlayerFireCooldown = 0.16;
-const double kBoltRelativeSpeed = 540.0;
+const double kPlayerFireCooldown = 0.44;
+const double kBoltRelativeSpeed = 300.0;
 const double kRespawnInvulnerabilitySeconds = 2.2;
 
-/// Nonlinear forward speed bonus added per sector (1-based).
+/// Number of bullets fired simultaneously at a given [sector] (1-based).
 ///
-/// - Sectors 1..4: gentle ramp (+8/sector -> 0, 8, 16, 24)
-/// - Sectors 5..7: noticeable mid-game climb (+14/sector -> 38, 52, 66)
-/// - Sectors 8+: serious high-level rush (+22/sector -> 88, 110, 132, 155 cap)
-double speedBonusForSector(int sector) {
+/// Progression:
+/// - Sectors 1..9: 1 bullet
+/// - Sector 10: +1 (2)
+/// - Sector 25: +1 (3)
+/// - Sector 50: +1 (4)
+/// - Sector 100 and every 100 sectors thereafter (200, 300, ...): +1 each
+int bulletCountForSector(int sector) {
   final s = sector < 1 ? 1 : sector;
-  var bonus = 0.0;
+  var count = 1;
+  if (s >= 10) count++;
+  if (s >= 25) count++;
+  if (s >= 50) count++;
+  if (s >= 100) {
+    count += s ~/ 100;
+  }
+  return count;
+}
+
+/// Gentle automatic forward scroll speed scaled by [sector] (1-based).
+///
+/// - Sectors 1..5: +5.0 per sector (`92 -> 112`)
+/// - Sectors 6..15: +7.0 per sector (`119 -> 182`)
+/// - Sectors 16+: +9.0 per sector capped at [kMaxScrollSpeed] (`265.0`)
+double scrollSpeedForSector(int sector) {
+  final s = sector < 1 ? 1 : sector;
+  var speed = kBaseScrollSpeed;
   for (var level = 2; level <= s; level++) {
-    if (level <= 4) {
-      bonus += 8.0;
-    } else if (level <= 7) {
-      bonus += 14.0;
+    if (level <= 5) {
+      speed += 5.0;
+    } else if (level <= 15) {
+      speed += 7.0;
     } else {
-      bonus += 22.0;
+      speed += 9.0;
+    }
+    if (speed >= kMaxScrollSpeed) {
+      return kMaxScrollSpeed;
     }
   }
-  return bonus.clamp(0.0, kMaxSectorSpeedBonus).toDouble();
-}
-
-/// Throttle modes controlling forward scroll speed and fuel consumption.
-enum SpeedMode {
-  slow,
-  cruise,
-  boost,
-}
-
-/// Convenience tuning helpers on [SpeedMode].
-extension SpeedModeTuning on SpeedMode {
-  double get baseSpeed {
-    switch (this) {
-      case SpeedMode.slow:
-        return kSpeedSlow;
-      case SpeedMode.cruise:
-        return kSpeedCruise;
-      case SpeedMode.boost:
-        return kSpeedBoost;
-    }
-  }
-
-  /// Forward scroll speed scaled nonlinearly by current [sector] (1-based).
-  double speedForSector(int sector) {
-    return baseSpeed + speedBonusForSector(sector);
-  }
-
-  double get fuelDrainPerSecond {
-    switch (this) {
-      case SpeedMode.slow:
-        return kFuelDrainSlow;
-      case SpeedMode.cruise:
-        return kFuelDrainCruise;
-      case SpeedMode.boost:
-        return kFuelDrainBoost;
-    }
-  }
-
-  /// Fixed vertical player anchor inside the 640px virtual viewport so the jet
-  /// never drifts upward or exits the screen.
-  double get playerViewportY => kPlayerFixedY;
-
-  String get label {
-    switch (this) {
-      case SpeedMode.slow:
-        return 'YAVAŞ';
-      case SpeedMode.cruise:
-        return 'SEYİR';
-      case SpeedMode.boost:
-        return 'TURBO';
-    }
-  }
+  return speed;
 }
 
 /// High-level gameplay lifecycle phase.
@@ -136,6 +102,9 @@ enum GamePhase {
 }
 
 /// Immutable snapshot consumed by the Flutter HUD & overlay layer.
+///
+/// Fuel equality is quantized to 2% steps so the Flutter HUD rebuilds only a
+/// couple of times per second instead of every game frame.
 class CanyonHudState {
   const CanyonHudState({
     required this.phase,
@@ -144,18 +113,17 @@ class CanyonHudState {
     required this.fuel,
     required this.lives,
     required this.sector,
-    required this.speedMode,
+    required this.bulletCount,
     required this.isRefueling,
     required this.isFuelLow,
-    required this.autoFire,
     required this.sfxEnabled,
     required this.isNewHighScore,
   });
 
   factory CanyonHudState.initial({
     int highScore = 0,
-    bool autoFire = true,
     bool sfxEnabled = true,
+    int sector = 1,
   }) {
     return CanyonHudState(
       phase: GamePhase.playing,
@@ -163,11 +131,10 @@ class CanyonHudState {
       highScore: highScore,
       fuel: kMaxFuel,
       lives: kStartingLives,
-      sector: 1,
-      speedMode: SpeedMode.cruise,
+      sector: sector,
+      bulletCount: bulletCountForSector(sector),
       isRefueling: false,
       isFuelLow: false,
-      autoFire: autoFire,
       sfxEnabled: sfxEnabled,
       isNewHighScore: false,
     );
@@ -179,10 +146,9 @@ class CanyonHudState {
   final double fuel;
   final int lives;
   final int sector;
-  final SpeedMode speedMode;
+  final int bulletCount;
   final bool isRefueling;
   final bool isFuelLow;
-  final bool autoFire;
   final bool sfxEnabled;
   final bool isNewHighScore;
 
@@ -193,10 +159,9 @@ class CanyonHudState {
     double? fuel,
     int? lives,
     int? sector,
-    SpeedMode? speedMode,
+    int? bulletCount,
     bool? isRefueling,
     bool? isFuelLow,
-    bool? autoFire,
     bool? sfxEnabled,
     bool? isNewHighScore,
   }) {
@@ -207,10 +172,9 @@ class CanyonHudState {
       fuel: fuel ?? this.fuel,
       lives: lives ?? this.lives,
       sector: sector ?? this.sector,
-      speedMode: speedMode ?? this.speedMode,
+      bulletCount: bulletCount ?? this.bulletCount,
       isRefueling: isRefueling ?? this.isRefueling,
       isFuelLow: isFuelLow ?? this.isFuelLow,
-      autoFire: autoFire ?? this.autoFire,
       sfxEnabled: sfxEnabled ?? this.sfxEnabled,
       isNewHighScore: isNewHighScore ?? this.isNewHighScore,
     );
@@ -223,13 +187,12 @@ class CanyonHudState {
         other.phase == phase &&
         other.score == score &&
         other.highScore == highScore &&
-        (other.fuel - fuel).abs() < 0.01 &&
+        (other.fuel / 2.0).round() == (fuel / 2.0).round() &&
         other.lives == lives &&
         other.sector == sector &&
-        other.speedMode == speedMode &&
+        other.bulletCount == bulletCount &&
         other.isRefueling == isRefueling &&
         other.isFuelLow == isFuelLow &&
-        other.autoFire == autoFire &&
         other.sfxEnabled == sfxEnabled &&
         other.isNewHighScore == isNewHighScore;
   }
@@ -239,13 +202,12 @@ class CanyonHudState {
         phase,
         score,
         highScore,
-        (fuel * 10).round(),
+        (fuel / 2.0).round(),
         lives,
         sector,
-        speedMode,
+        bulletCount,
         isRefueling,
         isFuelLow,
-        autoFire,
         sfxEnabled,
         isNewHighScore,
       );
