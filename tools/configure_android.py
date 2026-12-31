@@ -30,10 +30,10 @@ def _a(name: str) -> str:
 def _patch_gradle_kts(gradle_path: Path, use_release_keystore: bool) -> None:
     text = gradle_path.read_text(encoding="utf-8")
 
-    # SDK levels
+    # Preserve newer Flutter SDK defaults (e.g. API 36+) while enforcing minimum floors.
     text, n = re.subn(
         r"(\bcompileSdk\s*=\s*)([^\r\n]+)",
-        rf"\g<1>{COMPILE_SDK}",
+        rf"\g<1>maxOf(flutter.compileSdkVersion, {COMPILE_SDK})",
         text,
         count=1,
     )
@@ -42,7 +42,7 @@ def _patch_gradle_kts(gradle_path: Path, use_release_keystore: bool) -> None:
 
     text, n = re.subn(
         r"(\bminSdk\s*=\s*)([^\r\n]+)",
-        rf"\g<1>{MIN_SDK}",
+        rf"\g<1>maxOf(flutter.minSdkVersion, {MIN_SDK})",
         text,
         count=1,
     )
@@ -51,7 +51,7 @@ def _patch_gradle_kts(gradle_path: Path, use_release_keystore: bool) -> None:
 
     text, n = re.subn(
         r"(\btargetSdk\s*=\s*)([^\r\n]+)",
-        rf"\g<1>{TARGET_SDK}",
+        rf"\g<1>maxOf(flutter.targetSdkVersion, {TARGET_SDK})",
         text,
         count=1,
     )
@@ -102,10 +102,10 @@ def _patch_gradle_kts(gradle_path: Path, use_release_keystore: bool) -> None:
 def _patch_gradle_groovy(gradle_path: Path, use_release_keystore: bool) -> None:
     text = gradle_path.read_text(encoding="utf-8")
 
-    # SDK levels (supports both `compileSdk = ...` and `compileSdk ...` / `compileSdkVersion ...`)
+    # SDK levels (preserve newer Flutter SDK defaults while enforcing minimum floors)
     text, n = re.subn(
         r"(\bcompileSdk(?:Version)?\s*(?:=\s*|\s+))([^\r\n]+)",
-        rf"compileSdk = {COMPILE_SDK}",
+        rf"compileSdk = Math.max(flutter.compileSdkVersion, {COMPILE_SDK})",
         text,
         count=1,
     )
@@ -114,7 +114,7 @@ def _patch_gradle_groovy(gradle_path: Path, use_release_keystore: bool) -> None:
 
     text, n = re.subn(
         r"(\bminSdk(?:Version)?\s*(?:=\s*|\s+))([^\r\n]+)",
-        rf"minSdk = {MIN_SDK}",
+        rf"minSdk = Math.max(flutter.minSdkVersion, {MIN_SDK})",
         text,
         count=1,
     )
@@ -123,7 +123,7 @@ def _patch_gradle_groovy(gradle_path: Path, use_release_keystore: bool) -> None:
 
     text, n = re.subn(
         r"(\btargetSdk(?:Version)?\s*(?:=\s*|\s+))([^\r\n]+)",
-        rf"targetSdk = {TARGET_SDK}",
+        rf"targetSdk = Math.max(flutter.targetSdkVersion, {TARGET_SDK})",
         text,
         count=1,
     )

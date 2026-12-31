@@ -97,10 +97,34 @@ jobs:
           fi
 
       - name: Build release APK
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p diagnostics
+          if ! flutter build apk --release 2>&1 | tee diagnostics/build-apk.log; then
+            SUMMARY=$(grep -E 'FAILURE:|ERROR:|Execution failed|Exception|requires libraries' diagnostics/build-apk.log | tail -n 15 || true)
+            if [ -z "$SUMMARY" ]; then
+              SUMMARY=$(tail -n 20 diagnostics/build-apk.log)
+            fi
+            ESCAPED=$(printf '%s' "$SUMMARY" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=APK build failed::${ESCAPED}"
+            exit 1
+          fi
 
       - name: Build Google Play Android App Bundle
-        run: flutter build appbundle --release
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p diagnostics
+          if ! flutter build appbundle --release 2>&1 | tee diagnostics/build-aab.log; then
+            SUMMARY=$(grep -E 'FAILURE:|ERROR:|Execution failed|Exception|requires libraries' diagnostics/build-aab.log | tail -n 15 || true)
+            if [ -z "$SUMMARY" ]; then
+              SUMMARY=$(tail -n 20 diagnostics/build-aab.log)
+            fi
+            ESCAPED=$(printf '%s' "$SUMMARY" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+            echo "::error title=AAB build failed::${ESCAPED}"
+            exit 1
+          fi
 
       - name: Verify APK, AAB, and 16 KiB ELF page alignment
         shell: bash
