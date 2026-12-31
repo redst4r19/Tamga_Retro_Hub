@@ -77,6 +77,9 @@ abstract final class CanyonSpriteCache {
         _bake('fuel_base', 114, 156, (canvas, size) {
           CanyonArtPainter._drawFuelBody(canvas, size);
         }),
+        _bake('speed_pkg', 90, 90, (canvas, size) {
+          CanyonArtPainter._drawSpeedPackageBody(canvas, size);
+        }),
         _bake('bolt', 18, 54, (canvas, size) {
           CanyonArtPainter._drawBoltBody(canvas, size);
         }),
@@ -688,6 +691,62 @@ abstract final class CanyonArtPainter {
     }
   }
 
+  static const List<String> _speedPkgRows = <String>[
+    'OOOOOOOOOOOO',
+    'OCCCCCCCCCCO',
+    'OCDDDDDDDDCO',
+    'OCDY.DY..DCO',
+    'OCDYYDYY.DCO',
+    'OCD.YY.YYDCO',
+    'OCDYYDYY.DCO',
+    'OCDY.DY..DCO',
+    'OCDDDDDDDDCO',
+    'OCGGGGGGGGCO',
+    'OCCCCCCCCCCO',
+    'OOOOOOOOOOOO',
+  ];
+
+  static const Map<String, Color> _speedPkgPalette = <String, Color>{
+    'O': Color(0xFF09101E),
+    'C': Color(0xFF22D3EE), // neon cyan crate frame
+    'D': Color(0xFF0F172A), // dark inner panel
+    'Y': Color(0xFFFACC15), // bright gold >> speed chevrons
+    'G': Color(0xFF0EA5E9), // cyan bevel highlight
+  };
+
+  static void _drawSpeedPackageBody(Canvas canvas, Size size) {
+    _drawPixelGrid(canvas, size, _speedPkgRows, _speedPkgPalette);
+  }
+
+  /// Rare retro cyan/gold speed & agility boost package crate with pulsing aura.
+  static void drawSpeedPackage(
+    Canvas canvas,
+    Size size, {
+    required double pulsePhase,
+  }) {
+    final w = size.width;
+    final h = size.height;
+    if (w <= 0 || h <= 0) return;
+
+    final pulse = 0.5 + 0.5 * math.sin(pulsePhase);
+    if (pulse > 0.25) {
+      _gridPaint.color = Color.fromARGB(
+        (60 + (115 * pulse)).round().clamp(0, 255),
+        34,
+        211,
+        238,
+      );
+      canvas.drawRect(Rect.fromLTWH(-3.0, -3.0, w + 6.0, h + 6.0), _gridPaint);
+    }
+
+    final cached = CanyonSpriteCache.get('speed_pkg');
+    if (cached != null) {
+      _blitImage(canvas, cached, Offset.zero & size);
+    } else {
+      _drawSpeedPackageBody(canvas, size);
+    }
+  }
+
   static void _drawBoltBody(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
@@ -700,7 +759,19 @@ abstract final class CanyonArtPainter {
   }
 
   /// Crisp retro bright yellow-white laser bolt with orange tail pixel.
-  static void drawPlasmaBolt(Canvas canvas, Size size) {
+  static void drawSpeedPackage(
+  Canvas canvas,
+  Size size, {
+  required double pulsePhase,
+}) {
+  CanyonArtPainter.drawSpeedPackage(
+    canvas,
+    size,
+    pulsePhase: pulsePhase,
+  );
+}
+
+void drawPlasmaBolt(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
     final cached = CanyonSpriteCache.get('bolt');
     if (cached != null) {
@@ -793,6 +864,18 @@ void drawBridge(
     width: width,
     hp: hp,
     maxHp: maxHp,
+  );
+}
+
+void drawSpeedPackage(
+  Canvas canvas,
+  Size size, {
+  required double pulsePhase,
+}) {
+  CanyonArtPainter.drawSpeedPackage(
+    canvas,
+    size,
+    pulsePhase: pulsePhase,
   );
 }
 

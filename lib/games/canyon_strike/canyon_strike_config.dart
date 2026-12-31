@@ -15,6 +15,16 @@ const double kSliceHeight = 32.0;
 const double kBaseScrollSpeed = 92.0;
 const double kMaxScrollSpeed = 265.0;
 
+/// Rate-limited horizontal handling curve (world units / second).
+/// Starts calm & weighty, climbs gently with sector, and jumps with rare
+/// collectible speed/agility packages.
+const double kBaseLateralSpeed = 135.0;
+const double kLateralSectorStep = 2.5;
+const double kMaxLateralSectorBonus = 95.0;
+const double kAgilityPackageBonus = 22.0;
+const int kMaxAgilityPackages = 5;
+const double kMaxLateralSpeed = 320.0;
+
 /// Fuel system tuning (balanced for automatic progressive speed).
 const double kMaxFuel = 100.0;
 const double kFuelDrainPerSecond = 3.6;
@@ -26,6 +36,7 @@ const int kScoreBoat = 60;
 const int kScoreChopper = 90;
 const int kScoreStriker = 150;
 const int kScoreFuelDestroy = 120;
+const int kScoreSpeedPackage = 250;
 const int kScoreBridgeBase = 500;
 const int kScoreBridgeSectorBonus = 100;
 const int kExtraLifeInterval = 10000;
@@ -46,29 +57,21 @@ const double kEnemySafeZoneHeight = 360.0;
 const double kPlayerWidth = 48.0;
 const double kPlayerHeight = 50.0;
 const double kPlayerFixedY = 545.0;
-const double kPlayerKeyboardSpeed = 235.0;
-const double kPlayerFireCooldown = 0.44;
+const double kPlayerFireCooldown = 0.24;
 const double kBoltRelativeSpeed = 300.0;
 const double kRespawnInvulnerabilitySeconds = 2.2;
 
-/// Number of bullets fired simultaneously at a given [sector] (1-based).
+/// Maximum number of active player bullets allowed on screen simultaneously.
 ///
-/// Progression:
-/// - Sectors 1..9: 1 bullet
-/// - Sector 10: +1 (2)
-/// - Sector 25: +1 (3)
-/// - Sector 50: +1 (4)
-/// - Sector 100 and every 100 sectors thereafter (200, 300, ...): +1 each
+/// Strict screen-capped rule:
+/// - Sectors 1..49: **1** bullet (next shot waits until current exits/hits)
+/// - Sectors 50..99: **2** bullets
+/// - Sectors 100+: **3** bullets (hard maximum cap)
 int bulletCountForSector(int sector) {
   final s = sector < 1 ? 1 : sector;
-  var count = 1;
-  if (s >= 10) count++;
-  if (s >= 25) count++;
-  if (s >= 50) count++;
-  if (s >= 100) {
-    count += s ~/ 100;
-  }
-  return count;
+  if (s >= 100) return 3;
+  if (s >= 50) return 2;
+  return 1;
 }
 
 /// Gentle automatic forward scroll speed scaled by [sector] (1-based).
@@ -94,6 +97,24 @@ double scrollSpeedForSector(int sector) {
   return speed;
 }
 
+/// Maximum horizontal steering speed allowed at [sector] and [agilityPackages].
+double lateralSpeedForSector(int sector, {int agilityPackages = 0}) {
+  final safeSector = sector < 1 ? 1 : sector;
+  final clampedPackages = agilityPackages < 0
+      ? 0
+      : (agilityPackages > kMaxAgilityPackages
+          ? kMaxAgilityPackages
+          : agilityPackages);
+  final rawSectorBonus = (safeSector - 1) * kLateralSectorStep;
+  final sectorBonus = rawSectorBonus > kMaxLateralSectorBonus
+      ? kMaxLateralSectorBonus
+      : rawSectorBonus;
+  final total = kBaseLateralSpeed +
+      sectorBonus +
+      (clampedPackages * kAgilityPackageBonus);
+  return total > kMaxLateralSpeed ? kMaxLateralSpeed : total;
+}
+
 /// High-level gameplay lifecycle phase.
 enum GamePhase {
   playing,
@@ -114,6 +135,7 @@ class CanyonHudState {
     required this.lives,
     required this.sector,
     required this.bulletCount,
+    this.agilityLevel = 0,
     required this.isRefueling,
     required this.isFuelLow,
     required this.sfxEnabled,
@@ -133,6 +155,7 @@ class CanyonHudState {
       lives: kStartingLives,
       sector: sector,
       bulletCount: bulletCountForSector(sector),
+      agilityLevel: 0,
       isRefueling: false,
       isFuelLow: false,
       sfxEnabled: sfxEnabled,
@@ -147,6 +170,7 @@ class CanyonHudState {
   final int lives;
   final int sector;
   final int bulletCount;
+  final int agilityLevel;
   final bool isRefueling;
   final bool isFuelLow;
   final bool sfxEnabled;
@@ -160,6 +184,7 @@ class CanyonHudState {
     int? lives,
     int? sector,
     int? bulletCount,
+    int? agilityLevel,
     bool? isRefueling,
     bool? isFuelLow,
     bool? sfxEnabled,
@@ -173,6 +198,7 @@ class CanyonHudState {
       lives: lives ?? this.lives,
       sector: sector ?? this.sector,
       bulletCount: bulletCount ?? this.bulletCount,
+      agilityLevel: agilityLevel ?? this.agilityLevel,
       isRefueling: isRefueling ?? this.isRefueling,
       isFuelLow: isFuelLow ?? this.isFuelLow,
       sfxEnabled: sfxEnabled ?? this.sfxEnabled,
@@ -191,6 +217,7 @@ class CanyonHudState {
         other.lives == lives &&
         other.sector == sector &&
         other.bulletCount == bulletCount &&
+        other.agilityLevel == agilityLevel &&
         other.isRefueling == isRefueling &&
         other.isFuelLow == isFuelLow &&
         other.sfxEnabled == sfxEnabled &&
@@ -206,6 +233,7 @@ class CanyonHudState {
         lives,
         sector,
         bulletCount,
+        agilityLevel,
         isRefueling,
         isFuelLow,
         sfxEnabled,

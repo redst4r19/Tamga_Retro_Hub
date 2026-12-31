@@ -15,6 +15,7 @@ import 'components/enemy_component.dart';
 import 'components/fuel_depot_component.dart';
 import 'components/player_jet_component.dart';
 import 'components/projectile_component.dart';
+import 'components/speed_package_component.dart';
 import 'level/canyon_generator.dart';
 import 'rendering/pixel_art_painter.dart';
 
@@ -23,9 +24,10 @@ import 'rendering/pixel_art_painter.dart';
 /// Features:
 /// - Fixed screen-space 360x640 viewport anchored at `(0, 0)` (player locked at
 ///   [kPlayerFixedY] at the bottom of the screen).
-/// - Always-on automatic retro fire with steering-guided bullet curve ("falso").
-/// - Automatic level-based multi-bullet progression (10, 25, 50, 100, 200, ...).
-/// - Gentle automatic progressive scrolling speed scaled by sector.
+/// - Strict screen-capped auto-fire (max 1 active bullet; 2 at S50, 3 at S100)
+///   with steering-guided bullet curve ("falso").
+/// - Smooth rate-limited lateral steering that scales gently with sector and
+///   accelerates further when collecting rare speed/agility packages.
 class CanyonStrikeGame extends FlameGame
     with HasCollisionDetection, KeyboardEvents {
   CanyonStrikeGame({
@@ -77,6 +79,7 @@ class CanyonStrikeGame extends FlameGame
   bool _isNewHighScore = false;
   int _lives = kStartingLives;
   int _sector = 1;
+  int _agilityLevel = 0;
   int _nextExtraLifeScore = kExtraLifeInterval;
 
   double _fuel = kMaxFuel;
@@ -84,11 +87,14 @@ class CanyonStrikeGame extends FlameGame
   double _dragSensitivity;
 
   // World-space Y currently aligned with the TOP of the fixed 640px screen.
-  // Advances negatively as the player flies forward (up-river).
   double _cameraTopY = -kWorldHeight;
   double _checkpointY = 0.0;
 
-  // Always-on automatic fire cooldown & steering flags.
+  // Smooth rate-limited horizontal target.
+  double _targetPlayerX = kWorldWidth * 0.5;
+  static const double _maxTargetLead = 56.0;
+
+  // Always-on screen-capped automatic fire cooldown & keyboard flags.
   double _fireCooldown = 0.0;
   bool _moveLeftPressed = false;
   bool _moveRightPressed = false;
@@ -97,20 +103,29 @@ class CanyonStrikeGame extends FlameGame
   // encounters cleanly without duplicating cleared bridges.
   final List<SpawnDescriptor> _retainedSpawns = <SpawnDescriptor>[];
   final Set<int> _destroyedBridgeIds = <int>{};
+  final Set<int> _collectedSpeedIds = <int>{};
 
   // Public read-only accessors for Flame components, overlays, and tests.
   GamePhase get phase => _phase;
   int get sector => _sector;
+  int get agilityLevel => _agilityLevel;
   double get cameraTopY => _cameraTopY;
   double get cameraBottomY => _cameraTopY + kWorldHeight;
   double get currentScrollSpeed => scrollSpeedForSector(_sector);
+  double get currentLateralSpeed =>
+      lateralSpeedForSector(_sector, agilityPackages: _agilityLevel);
   int get currentBulletCount => bulletCountForSector(_sector);
+  double get playerScreenX =>
+      _worldReady ? _player.position.x : kWorldWidth * 0.5;
   double get playerScreenY => _worldReady ? _player.position.y : kPlayerFixedY;
   double get playerWorldY => screenToWorldY(playerScreenY);
 
-  /// Active flying player bolts (used by tests & diagnostics).
+  /// Active flying player bolts (used by tests & screen-cap enforcement).
   List<PlayerBoltComponent> get activeBolts => _worldReady
-      ? world.children.whereType<PlayerBoltComponent>().toList(growable: false)
+      ? world.children
+          .whereType<PlayerBoltComponent>()
+          .where((bolt) => !bolt.isRemoved && !bolt.isRemoving)
+          .toList(growable: false)
       : const <PlayerBoltComponent>[];
 
   /// Converts a canyon world-space Y coordinate into fixed screen-space Y.
@@ -143,6 +158,7 @@ class CanyonStrikeGame extends FlameGame
     _isNewHighScore = false;
     _lives = kStartingLives;
     _sector = _initialSector;
+    _agilityLevel = 0;
     _nextExtraLifeScore = kExtraLifeInterval;
     _fuel = kMaxFuel;
     _refuelingThisFrame = false;
@@ -154,6 +170,7 @@ class CanyonStrikeGame extends FlameGame
     _checkpointY = 0.0;
     _retainedSpawns.clear();
     _destroyedBridgeIds.clear();
+    _collectedSpeedIds.clear();
 
     camera.viewfinder.anchor = Anchor.topLeft;
     camera.viewfinder.position = Vector2.zero();
@@ -164,6 +181,7 @@ class CanyonStrikeGame extends FlameGame
     _terrain = CanyonTerrainComponent();
     final startWorldY = screenToWorldY(kPlayerFixedY);
     final startX = _safeChannelCenterX(startWorldY);
+    _targetPlayerX = startX;
 
     _player = PlayerJetComponent()..position = Vector2(startX, kPlayerFixedY);
 
@@ -218,6 +236,16 @@ class CanyonStrikeGame extends FlameGame
           ),
         );
         break;
+      case SpawnKind.speedBoost:
+        if (!_collectedSpeedIds.contains(descriptor.id)) {
+          world.add(
+            SpeedPackageComponent.fromDescriptor(
+              descriptor,
+              initialScreenY: initialScreenY,
+            ),
+          );
+        }
+        break;
       case SpawnKind.bridge:
         if (!_destroyedBridgeIds.contains(descriptor.id)) {
           world.add(
@@ -250,12 +278,25 @@ class CanyonStrikeGame extends FlameGame
     // 2. Keep player jet strictly anchored at the bottom of the screen.
     _player.position.y = kPlayerFixedY;
 
-    // 3. Apply held keyboard horizontal steering.
+    // 3. Apply smooth rate-limited lateral movement (keyboard or touch target).
     final moveAxis =
         (_moveRightPressed ? 1.0 : 0.0) - (_moveLeftPressed ? 1.0 : 0.0);
+    final maxStep = currentLateralSpeed * clampedDt;
     if (moveAxis != 0.0) {
-      final dx = moveAxis * kPlayerKeyboardSpeed * clampedDt;
-      _movePlayerHorizontally(dx, bankFromDirection: moveAxis);
+      const minX = kPlayerWidth * 0.5;
+      const maxX = kWorldWidth - (kPlayerWidth * 0.5);
+      _targetPlayerX = (_player.position.x + (moveAxis * maxStep))
+          .clamp(minX, maxX)
+          .toDouble();
+    }
+
+    final diffX = _targetPlayerX - _player.position.x;
+    if (diffX.abs() > 0.05) {
+      final stepX = diffX.clamp(-maxStep, maxStep).toDouble();
+      _applyPlayerHorizontalStep(
+        stepX,
+        bankFromDirection: moveAxis != 0.0 ? moveAxis : null,
+      );
     }
 
     // 4. Generate terrain ahead & prune slices safely behind screen/checkpoint.
@@ -267,12 +308,12 @@ class CanyonStrikeGame extends FlameGame
     generator.pruneBelow(pruneLimitY);
     _retainedSpawns.removeWhere((item) => item.worldY > pruneLimitY);
 
-    // 5. Always-on calm automatic weapon firing.
+    // 5. Strict screen-capped automatic firing (max 1 -> S50: 2 -> S100: 3).
     if (_fireCooldown > 0.0) {
       _fireCooldown = math.max(0.0, _fireCooldown - clampedDt);
     }
-    if (_fireCooldown <= 0.0) {
-      _firePlayerBolt();
+    if (_fireCooldown <= 0.0 && activeBolts.length < currentBulletCount) {
+      _fireSingleBolt();
     }
 
     // 6. Reset per-frame refuel flag before child updates & collision sweep.
@@ -320,7 +361,7 @@ class CanyonStrikeGame extends FlameGame
     _emitHud();
   }
 
-  void _movePlayerHorizontally(double dx, {double? bankFromDirection}) {
+  void _applyPlayerHorizontalStep(double dx, {double? bankFromDirection}) {
     const minX = kPlayerWidth * 0.5;
     const maxX = kWorldWidth - (kPlayerWidth * 0.5);
     final oldX = _player.position.x;
@@ -331,10 +372,10 @@ class CanyonStrikeGame extends FlameGame
     if (bankFromDirection != null) {
       _player.setDirectionalBank(bankFromDirection);
     } else {
-      _player.applyBankImpulse(dx);
+      _player.applyBankImpulse(appliedDx);
     }
 
-    // Curve ("falso") all active flying bullets smoothly with player steering!
+    // Curve ("falso") all active flying bullets smoothly with actual jet motion.
     if (appliedDx.abs() > 0.01) {
       for (final bolt in world.children.whereType<PlayerBoltComponent>()) {
         if (!bolt.isRemoved && !bolt.isRemoving) {
@@ -344,30 +385,11 @@ class CanyonStrikeGame extends FlameGame
     }
   }
 
-  void _firePlayerBolt() {
+  void _fireSingleBolt() {
     _fireCooldown = kPlayerFireCooldown;
-    final count = currentBulletCount;
     final originX = _player.position.x;
     final originY = _player.position.y - (_player.size.y * 0.50);
-
-    if (count == 1) {
-      world.add(PlayerBoltComponent(startPosition: Vector2(originX, originY)));
-    } else {
-      final halfSpan = math.min(20.0, (count - 1) * 9.0);
-      final step = (halfSpan * 2.0) / (count - 1);
-      for (var i = 0; i < count; i++) {
-        final offsetX = -halfSpan + (i * step);
-        final norm = halfSpan > 0 ? (offsetX / halfSpan) : 0.0;
-        // Subtle outward fan on higher multi-bullet tiers (very gentle).
-        final fanVel = count >= 5 ? (norm * 24.0) : 0.0;
-        world.add(
-          PlayerBoltComponent(
-            startPosition: Vector2(originX + offsetX, originY),
-            initialLateralVelocity: fanVel,
-          ),
-        );
-      }
-    }
+    world.add(PlayerBoltComponent(startPosition: Vector2(originX, originY)));
     _soundManager.playFire();
   }
 
@@ -436,6 +458,30 @@ class CanyonStrikeGame extends FlameGame
     _emitHud();
   }
 
+  /// Handles collection of a rare speed/agility river package.
+  void onSpeedPackageCollected(Vector2 screenPosition, {int spawnId = 0}) {
+    if (spawnId > 0) {
+      _collectedSpeedIds.add(spawnId);
+    }
+    _addScore(kScoreSpeedPackage);
+    final upgraded = _agilityLevel < kMaxAgilityPackages;
+    if (upgraded) {
+      _agilityLevel += 1;
+    }
+    spawnExplosion(screenPosition);
+    spawnFloatingLabel(
+      upgraded ? 'HIZ +1! (+$kScoreSpeedPackage)' : 'MAX HIZ! +$kScoreSpeedPackage',
+      screenPosition,
+      red: 34,
+      green: 211,
+      blue: 238,
+      fontSize: 14.0,
+      duration: 1.45,
+    );
+    _soundManager.playCheckpoint();
+    _emitHud();
+  }
+
   /// Handles non-fatal hit on a multi-HP sector bridge.
   void onBridgeDamaged(Vector2 screenPosition) {
     spawnExplosion(screenPosition);
@@ -480,7 +526,7 @@ class CanyonStrikeGame extends FlameGame
 
     if (newBullets > previousBullets) {
       spawnFloatingLabel(
-        '+1 MERMİ! (x$newBullets)',
+        'MAX $newBullets MERMİ!',
         Vector2(kWorldWidth * 0.5, center.y - 68.0),
         red: 16,
         green: 185,
@@ -554,6 +600,7 @@ class CanyonStrikeGame extends FlameGame
     final respawnWorldY = screenToWorldY(kPlayerFixedY);
     final spawnX = _safeChannelCenterX(respawnWorldY);
     _player.position.setValues(spawnX, kPlayerFixedY);
+    _targetPlayerX = spawnX;
     _player.bank = 0.0;
     _player.setInvulnerable(kRespawnInvulnerabilitySeconds);
 
@@ -562,6 +609,7 @@ class CanyonStrikeGame extends FlameGame
           (c) =>
               c is EnemyComponent ||
               c is FuelDepotComponent ||
+              c is SpeedPackageComponent ||
               c is BridgeComponent ||
               c is PlayerBoltComponent,
         )
@@ -578,6 +626,11 @@ class CanyonStrikeGame extends FlameGame
         }
       } else if (descriptor.kind == SpawnKind.fuel) {
         if (descriptor.worldY < respawnWorldY - 80.0) {
+          _spawnComponentForDescriptor(descriptor);
+        }
+      } else if (descriptor.kind == SpawnKind.speedBoost) {
+        if (descriptor.worldY < respawnWorldY - 90.0 &&
+            !_collectedSpeedIds.contains(descriptor.id)) {
           _spawnComponentForDescriptor(descriptor);
         }
       } else {
@@ -624,12 +677,23 @@ class CanyonStrikeGame extends FlameGame
     }
   }
 
-  /// Applies a horizontal touch drag delta expressed in virtual world pixels.
+  /// Feeds horizontal touch drag delta into the smooth rate-limited target.
   void applyHorizontalDrag(double worldDx) {
     if (!_worldReady || _phase != GamePhase.playing) return;
     if (_player.isRemoved || _player.isRemoving) return;
+    const minX = kPlayerWidth * 0.5;
+    const maxX = kWorldWidth - (kPlayerWidth * 0.5);
     final scaledDx = worldDx * _dragSensitivity;
-    _movePlayerHorizontally(scaledDx);
+    final desired = (_targetPlayerX + scaledDx).clamp(minX, maxX).toDouble();
+    final minLead = math.max(minX, _player.position.x - _maxTargetLead);
+    final maxLead = math.min(maxX, _player.position.x + _maxTargetLead);
+    _targetPlayerX = desired.clamp(minLead, maxLead).toDouble();
+  }
+
+  /// Halts residual steering motion cleanly when the player lifts their finger.
+  void endHorizontalDrag() {
+    if (!_worldReady) return;
+    _targetPlayerX = _player.position.x;
   }
 
   /// Toggles sound effects enabled state.
@@ -666,6 +730,7 @@ class CanyonStrikeGame extends FlameGame
     _phase = GamePhase.paused;
     _moveLeftPressed = false;
     _moveRightPressed = false;
+    _targetPlayerX = _player.position.x;
     _emitHud();
     pauseEngine();
   }
@@ -741,6 +806,7 @@ class CanyonStrikeGame extends FlameGame
       lives: _lives,
       sector: _sector,
       bulletCount: currentBulletCount,
+      agilityLevel: _agilityLevel,
       isRefueling: _refuelingThisFrame,
       isFuelLow: _fuel < kLowFuelThreshold && _fuel > 0.0,
       sfxEnabled: _soundManager.sfxEnabled,

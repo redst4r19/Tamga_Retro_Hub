@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'country_catalog.dart';
+import 'pilot_profile.dart';
 
 /// Ranking scope supported by Tanga Retro Hub leaderboards.
 enum LeaderboardScope {
@@ -31,6 +32,7 @@ class ScoreEntry {
     required this.sector,
     required this.achievedAt,
     this.countryCode = 'TR',
+    this.avatarId = kDefaultAvatarId,
     this.playerId,
     this.rank,
     this.synced = false,
@@ -42,6 +44,7 @@ class ScoreEntry {
   final int sector;
   final DateTime achievedAt;
   final String countryCode;
+  final String avatarId;
   final String? playerId;
   final int? rank;
   final bool synced;
@@ -53,6 +56,7 @@ class ScoreEntry {
     int? sector,
     DateTime? achievedAt,
     String? countryCode,
+    String? avatarId,
     String? playerId,
     int? rank,
     bool? synced,
@@ -66,6 +70,7 @@ class ScoreEntry {
       countryCode: countryCode != null
           ? normalizeCountryCode(countryCode)
           : this.countryCode,
+      avatarId: avatarId != null ? avatarById(avatarId).id : this.avatarId,
       playerId: playerId ?? this.playerId,
       rank: rank ?? this.rank,
       synced: synced ?? this.synced,
@@ -80,6 +85,7 @@ class ScoreEntry {
       'sector': sector,
       'achievedAt': achievedAt.toUtc().toIso8601String(),
       'countryCode': normalizeCountryCode(countryCode),
+      'avatarId': avatarById(avatarId).id,
       'synced': synced,
     };
     if (playerId != null && playerId!.isNotEmpty) {
@@ -96,6 +102,7 @@ class ScoreEntry {
     final rawSector = json['sector'];
     final rawDate = json['achievedAt'];
     final rawCountry = json['countryCode'] as String?;
+    final rawAvatar = json['avatarId'] as String?;
     final rawPlayerId = json['playerId'] as String?;
     final rawRank = json['rank'];
 
@@ -118,10 +125,10 @@ class ScoreEntry {
       sector: rawSector is num ? rawSector.toInt() : 1,
       achievedAt: parsedDate,
       countryCode: normalizeCountryCode(rawCountry),
-      playerId:
-          (rawPlayerId != null && rawPlayerId.trim().isNotEmpty)
-              ? rawPlayerId.trim()
-              : null,
+      avatarId: avatarById(rawAvatar).id,
+      playerId: (rawPlayerId != null && rawPlayerId.trim().isNotEmpty)
+          ? rawPlayerId.trim()
+          : null,
       rank: rawRank is num ? rawRank.toInt() : null,
       synced: json['synced'] == true,
     );
@@ -137,6 +144,7 @@ class ScoreEntry {
         other.sector == sector &&
         other.achievedAt.toUtc() == achievedAt.toUtc() &&
         other.countryCode == countryCode &&
+        other.avatarId == avatarId &&
         other.playerId == playerId &&
         other.rank == rank &&
         other.synced == synced;
@@ -150,6 +158,7 @@ class ScoreEntry {
         sector,
         achievedAt.toUtc(),
         countryCode,
+        avatarId,
         playerId,
         rank,
         synced,
@@ -159,7 +168,7 @@ class ScoreEntry {
   String toString() {
     return 'ScoreEntry(gameId: $gameId, playerName: $playerName, '
         'score: $score, sector: $sector, countryCode: $countryCode, '
-        'playerId: $playerId, rank: $rank, '
+        'avatarId: $avatarId, playerId: $playerId, rank: $rank, '
         'achievedAt: ${achievedAt.toUtc().toIso8601String()}, '
         'synced: $synced)';
   }

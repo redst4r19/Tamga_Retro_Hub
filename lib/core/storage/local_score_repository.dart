@@ -6,9 +6,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/country_catalog.dart';
+import '../models/pilot_profile.dart';
 import '../models/score_entry.dart';
 
-/// Persistent player preferences shared across the Tanga Retro Hub.
+/// Persistent player preferences & profile shared across the Tanga Retro Hub.
 @immutable
 class PlayerSettings {
   const PlayerSettings({
@@ -17,6 +18,8 @@ class PlayerSettings {
     this.dragSensitivity = 1.2,
     this.countryCode = 'TR',
     this.playerCallsign = 'ACE',
+    this.avatarId = kDefaultAvatarId,
+    this.bestSector = 1,
   });
 
   final bool sfxEnabled;
@@ -24,6 +27,8 @@ class PlayerSettings {
   final double dragSensitivity;
   final String countryCode;
   final String playerCallsign;
+  final String avatarId;
+  final int bestSector;
 
   PlayerSettings copyWith({
     bool? sfxEnabled,
@@ -31,6 +36,8 @@ class PlayerSettings {
     double? dragSensitivity,
     String? countryCode,
     String? playerCallsign,
+    String? avatarId,
+    int? bestSector,
   }) {
     return PlayerSettings(
       sfxEnabled: sfxEnabled ?? this.sfxEnabled,
@@ -42,6 +49,10 @@ class PlayerSettings {
       playerCallsign: playerCallsign != null
           ? _sanitizeCallsign(playerCallsign)
           : this.playerCallsign,
+      avatarId: avatarId != null ? avatarById(avatarId).id : this.avatarId,
+      bestSector: bestSector != null
+          ? (bestSector < 1 ? 1 : bestSector)
+          : this.bestSector,
     );
   }
 
@@ -58,6 +69,8 @@ class PlayerSettings {
       'dragSensitivity': dragSensitivity,
       'countryCode': normalizeCountryCode(countryCode),
       'playerCallsign': _sanitizeCallsign(playerCallsign),
+      'avatarId': avatarById(avatarId).id,
+      'bestSector': bestSector < 1 ? 1 : bestSector,
     };
   }
 
@@ -67,6 +80,12 @@ class PlayerSettings {
         rawSens is num ? rawSens.toDouble().clamp(0.5, 2.5).toDouble() : 1.2;
     final rawCountry = json['countryCode'] as String?;
     final rawCallsign = json['playerCallsign'] as String?;
+    final rawAvatar = json['avatarId'] as String?;
+    final rawBestSector = json['bestSector'];
+    final parsedBestSector =
+        rawBestSector is num && rawBestSector.toInt() >= 1
+            ? rawBestSector.toInt()
+            : 1;
     return PlayerSettings(
       sfxEnabled: json['sfxEnabled'] is bool ? json['sfxEnabled'] as bool : true,
       autoFire: json['autoFire'] is bool ? json['autoFire'] as bool : true,
@@ -74,6 +93,8 @@ class PlayerSettings {
       countryCode: normalizeCountryCode(rawCountry),
       playerCallsign:
           rawCallsign != null ? _sanitizeCallsign(rawCallsign) : 'ACE',
+      avatarId: avatarById(rawAvatar).id,
+      bestSector: parsedBestSector,
     );
   }
 
@@ -85,7 +106,9 @@ class PlayerSettings {
         other.autoFire == autoFire &&
         other.dragSensitivity == dragSensitivity &&
         other.countryCode == countryCode &&
-        other.playerCallsign == playerCallsign;
+        other.playerCallsign == playerCallsign &&
+        other.avatarId == avatarId &&
+        other.bestSector == bestSector;
   }
 
   @override
@@ -95,6 +118,8 @@ class PlayerSettings {
         dragSensitivity,
         countryCode,
         playerCallsign,
+        avatarId,
+        bestSector,
       );
 }
 
@@ -269,6 +294,7 @@ class LocalScoreRepository {
 
     final normalizedEntry = entry.copyWith(
       countryCode: normalizeCountryCode(entry.countryCode),
+      avatarId: avatarById(entry.avatarId).id,
     );
     final updated = <ScoreEntry>[...existing, normalizedEntry]
       ..sort(_compareScores);
@@ -377,6 +403,15 @@ class PlayerSettingsNotifier extends StateNotifier<PlayerSettings> {
 
   Future<void> setPlayerCallsign(String callsign) {
     return update(state.copyWith(playerCallsign: callsign));
+  }
+
+  Future<void> setAvatarId(String avatarId) {
+    return update(state.copyWith(avatarId: avatarById(avatarId).id));
+  }
+
+  Future<void> recordReachedSector(int sector) async {
+    if (sector <= state.bestSector) return;
+    await update(state.copyWith(bestSector: sector));
   }
 }
 

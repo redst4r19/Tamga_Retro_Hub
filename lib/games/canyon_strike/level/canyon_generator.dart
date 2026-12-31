@@ -38,6 +38,7 @@ enum SpawnKind {
   chopper,
   striker,
   fuel,
+  speedBoost,
   bridge,
 }
 
@@ -112,9 +113,10 @@ class CanyonGenerator {
   double _islandOffsetFromCenter = 0.0;
   double _islandMaxWidth = 44.0;
 
-  // Fuel & enemy pacing trackers (measured in slice indices).
+  // Fuel, rare speed package & enemy pacing trackers (measured in slice indices).
   int _lastFuelSliceIndex = 0;
   int _nextFuelSliceIndex = 24;
+  int _nextSpeedBoostSliceIndex = 190;
   int _nextEnemySliceIndex = 14;
 
   /// Number of slices currently retained in memory.
@@ -149,6 +151,7 @@ class CanyonGenerator {
 
     _lastFuelSliceIndex = 0;
     _nextFuelSliceIndex = _pickNextFuelSliceIndex(0);
+    _nextSpeedBoostSliceIndex = 175 + _rng.nextInt(80);
     _nextEnemySliceIndex = 13;
 
     // Emit generous opening slice at worldY = 0.0.
@@ -560,6 +563,17 @@ class CanyonGenerator {
       return;
     }
 
+    // Emit rare agility/speed package (~once every 2-2.5 sectors).
+    if (index >= _nextSpeedBoostSliceIndex &&
+        !inOpeningSafeZone &&
+        !isBridgeZone &&
+        (index - _lastFuelSliceIndex).abs() >= 2 &&
+        (_nextFuelSliceIndex - index).abs() >= 2) {
+      _spawnSpeedBoostOnSlice(slice);
+      _nextSpeedBoostSliceIndex = index + 185 + _rng.nextInt(85);
+      return;
+    }
+
     // Emit progressive enemies outside opening safe zone, bridges, and fuel buffers.
     final inEnemySafeZone = worldY > -kEnemySafeZoneHeight;
     final clearOfBridge = nearestBridge <= 0 || distToBridge > (_bridgeHalfBand + 1);
@@ -611,6 +625,45 @@ class CanyonGenerator {
         .clamp(_minBankMargin + halfW, kWorldWidth - _minBankMargin - halfW)
         .toDouble();
     return (left: safeCenter - halfW, right: safeCenter + halfW);
+  }
+
+  void _spawnSpeedBoostOnSlice(CanyonSlice slice) {
+    const margin = 22.0;
+    double safeLeft;
+    double safeRight;
+
+    if (slice.hasIsland) {
+      final leftBranchW = slice.islandLeftX - slice.leftWallX;
+      final rightBranchW = slice.rightWallX - slice.islandRightX;
+      if (leftBranchW >= rightBranchW) {
+        safeLeft = slice.leftWallX + margin;
+        safeRight = slice.islandLeftX - margin;
+      } else {
+        safeLeft = slice.islandRightX + margin;
+        safeRight = slice.rightWallX - margin;
+      }
+    } else {
+      safeLeft = slice.leftWallX + margin;
+      safeRight = slice.rightWallX - margin;
+    }
+
+    final spawnX = safeRight <= safeLeft
+        ? (safeLeft + safeRight) * 0.5
+        : safeLeft + (_rng.nextDouble() * (safeRight - safeLeft));
+
+    _pendingSpawns.add(
+      SpawnDescriptor(
+        id: _nextSpawnId++,
+        worldY: slice.worldY - (kSliceHeight * 0.5),
+        x: spawnX,
+        kind: SpawnKind.speedBoost,
+        facingRight: true,
+        patrolMinX: safeLeft,
+        patrolMaxX: safeRight,
+        bridgeWidth: 0.0,
+        sector: slice.sector,
+      ),
+    );
   }
 
   void _spawnFuelOnSlice(CanyonSlice slice, CanyonSlice? prevSlice) {

@@ -54,6 +54,7 @@ class EnemyComponent extends PositionComponent
         type = EnemyType.strikerJet;
         break;
       case SpawnKind.fuel:
+      case SpawnKind.speedBoost:
       case SpawnKind.bridge:
         type = EnemyType.patrolBoat;
         break;

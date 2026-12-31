@@ -2,15 +2,18 @@ import 'dart:async';
 
 import 'package:canyon_strike/games/canyon_strike/screens/canyon_strike_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/audio/sound_manager.dart';
 import '../../core/models/country_catalog.dart';
 import '../../core/models/game_entry.dart';
+import '../../core/models/pilot_profile.dart';
 import '../../core/storage/local_score_repository.dart';
 import '../../core/theme/retro_theme.dart';
 import '../game_registry.dart';
 import '../widgets/game_card_art.dart';
+import '../widgets/pilot_avatar.dart';
 import 'leaderboard_screen.dart';
 
 /// Main Material 3 retro-modern arcade launcher screen for Tanga Retro Hub.
@@ -301,6 +304,11 @@ class HubHomeScreen extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
+              _PilotProfileCard(
+                settings: ref.watch(playerSettingsProvider),
+                onEdit: () => _openSettingsSheet(context, ref),
+              ),
+              const SizedBox(height: 14),
               _FlagshipHeroCard(
                 game: flagship,
                 highScore: highScore,
@@ -669,19 +677,164 @@ class _UpcomingGameCard extends StatelessWidget {
   }
 }
 
-class _HubSettingsSheet extends ConsumerWidget {
+class _PilotProfileCard extends StatelessWidget {
+  const _PilotProfileCard({
+    required this.settings,
+    required this.onEdit,
+  });
+
+  final PlayerSettings settings;
+  final VoidCallback onEdit;
+
+  @override
+  Widget build(BuildContext context) {
+    final rank = rankForSector(settings.bestSector);
+    final nextRank = nextRankForSector(settings.bestSector);
+    final progress = rankProgressForSector(settings.bestSector);
+    final country = normalizeCountryCode(settings.countryCode);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: RetroTheme.panelDecoration(
+        borderColor: rank.accentColor.withAlpha(110),
+        backgroundColor: RetroColors.surface,
+        radius: 16,
+      ),
+      child: Row(
+        children: <Widget>[
+          PilotAvatarWidget(avatarId: settings.avatarId, size: 50),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Flexible(
+                      child: Text(
+                        settings.playerCallsign,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: RetroColors.textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '${countryFlagFromCode(country)} $country',
+                      style: const TextStyle(
+                        color: RetroColors.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    PilotRankBadge(rank: rank, compact: true),
+                    Text(
+                      'En Yüksek: S${settings.bestSector}',
+                      style: const TextStyle(
+                        color: RetroColors.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    minHeight: 5,
+                    value: progress,
+                    backgroundColor: RetroColors.surfaceHighlight,
+                    valueColor: AlwaysStoppedAnimation<Color>(rank.accentColor),
+                  ),
+                ),
+                if (nextRank != null) ...<Widget>[
+                  const SizedBox(height: 3),
+                  Text(
+                    'Sonraki rütbe: ${nextRank.titleTr} (S${nextRank.minSector})',
+                    style: const TextStyle(
+                      color: RetroColors.textMuted,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Profili Düzenle',
+            icon: const Icon(Icons.edit_rounded, size: 20),
+            color: RetroColors.neonCyan,
+            onPressed: onEdit,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HubSettingsSheet extends ConsumerStatefulWidget {
   const _HubSettingsSheet();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_HubSettingsSheet> createState() => _HubSettingsSheetState();
+}
+
+class _HubSettingsSheetState extends ConsumerState<_HubSettingsSheet> {
+  late final TextEditingController _nameController;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = ref.read(playerSettingsProvider).playerCallsign;
+    _nameController = TextEditingController(text: initial);
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  void _commitCallsign(String raw) {
+    final cleaned = raw.trim().toUpperCase();
+    final target = cleaned.isEmpty ? 'ACE' : cleaned;
+    unawaited(
+      ref.read(playerSettingsProvider.notifier).setPlayerCallsign(target),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final settings = ref.watch(playerSettingsProvider);
     final notifier = ref.read(playerSettingsProvider.notifier);
     final clampedSensitivity =
         settings.dragSensitivity.clamp(0.7, 1.8).toDouble();
+    final currentRank = rankForSector(settings.bestSector);
+    final nextRank = nextRankForSector(settings.bestSector);
 
     return SafeArea(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+        padding: EdgeInsets.fromLTRB(
+          20,
+          14,
+          20,
+          24 + MediaQuery.of(context).viewInsets.bottom,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -707,7 +860,7 @@ class _HubSettingsSheet extends ConsumerWidget {
                 const SizedBox(width: 10),
                 const Expanded(
                   child: Text(
-                    'UÇUŞ & SİSTEM AYARLARI',
+                    'PİLOT & SİSTEM AYARLARI',
                     style: TextStyle(
                       color: RetroColors.textPrimary,
                       fontSize: 17,
@@ -720,13 +873,170 @@ class _HubSettingsSheet extends ConsumerWidget {
                   tooltip: 'Kapat',
                   icon: const Icon(Icons.close_rounded),
                   onPressed: () {
+                    _commitCallsign(_nameController.text);
                     ref.read(soundManagerProvider).playClick();
                     Navigator.of(context).pop();
                   },
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
+
+            // Nickname field (auto-saved & used directly on Game Over).
+            const Text(
+              'Pilot Takma Adı',
+              style: TextStyle(
+                color: RetroColors.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _nameController,
+              maxLength: 12,
+              textCapitalization: TextCapitalization.characters,
+              inputFormatters: <TextInputFormatter>[
+                LengthLimitingTextInputFormatter(12),
+                FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9 _\-]')),
+                _UpperCaseFormatter(),
+              ],
+              style: const TextStyle(
+                color: RetroColors.textPrimary,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1.0,
+              ),
+              decoration: InputDecoration(
+                filled: true,
+                fillColor: RetroColors.surfaceContainer,
+                prefixIcon: const Icon(
+                  Icons.badge_rounded,
+                  color: RetroColors.neonCyan,
+                ),
+                hintText: 'ACE',
+                hintStyle: const TextStyle(color: RetroColors.textMuted),
+                counterStyle: const TextStyle(
+                  color: RetroColors.textMuted,
+                  fontSize: 11,
+                ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(color: RetroColors.borderSubtle),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(color: RetroColors.borderSubtle),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: const BorderSide(
+                    color: RetroColors.neonCyan,
+                    width: 1.5,
+                  ),
+                ),
+              ),
+              onChanged: _commitCallsign,
+              onSubmitted: _commitCallsign,
+            ),
+            const SizedBox(height: 6),
+
+            // Rank summary banner.
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: RetroColors.surfaceContainer,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: currentRank.accentColor.withAlpha(110)),
+              ),
+              child: Row(
+                children: <Widget>[
+                  PilotRankBadge(rank: currentRank),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      nextRank != null
+                          ? 'En yüksek: S${settings.bestSector} • Hedef: S${nextRank.minSector}'
+                          : 'Maksimum rütbeye ulaşıldı! (S${settings.bestSector})',
+                      style: const TextStyle(
+                        color: RetroColors.textSecondary,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // 8 retro pixel avatars (4 starter + 4 prestige unlockables).
+            const Text(
+              'Pilot Avatarı',
+              style: TextStyle(
+                color: RetroColors.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'İleri sektörlere ulaştıkça özel prestij avatarlarının kilidi açılır.',
+              style: TextStyle(
+                color: RetroColors.textMuted,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: kPilotAvatars.map((avatar) {
+                final unlocked = isAvatarUnlocked(avatar, settings.bestSector);
+                final selected = settings.avatarId == avatar.id;
+                return GestureDetector(
+                  onTap: () {
+                    ref.read(soundManagerProvider).playClick();
+                    if (!unlocked) {
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          SnackBar(
+                            duration: const Duration(seconds: 2),
+                            content: Text(
+                              '${avatar.nameTr} avatarı için Sektör ${avatar.minSector} seviyesine ulaşın.',
+                            ),
+                          ),
+                        );
+                      return;
+                    }
+                    unawaited(notifier.setAvatarId(avatar.id));
+                  },
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      PilotAvatarWidget(
+                        avatarId: avatar.id,
+                        size: 52,
+                        locked: !unlocked,
+                        selected: selected,
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        unlocked ? avatar.nameTr.split(' ').first : 'S${avatar.minSector}',
+                        style: TextStyle(
+                          color: selected
+                              ? RetroColors.amberGlow
+                              : (unlocked
+                                  ? RetroColors.textSecondary
+                                  : RetroColors.textMuted),
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(growable: false),
+            ),
+            const Divider(height: 22),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text(
@@ -903,5 +1213,15 @@ class _HubSettingsSheet extends ConsumerWidget {
         ),
       ),
     );
+  }
+}
+
+class _UpperCaseFormatter extends TextInputFormatter {
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    return newValue.copyWith(text: newValue.text.toUpperCase());
   }
 }

@@ -168,7 +168,7 @@ void main() {
       expect(await repository.loadHighScore(gameId), equals(0));
     });
 
-    test('PlayerSettings save and load round-trip preserves country and callsign', () async {
+    test('PlayerSettings save and load round-trip preserves country, callsign, avatar, and bestSector', () async {
       final defaults = await repository.loadSettings();
       expect(defaults.sfxEnabled, isTrue);
       expect(defaults.autoFire, isTrue);
@@ -178,6 +178,8 @@ void main() {
         equals(detectDeviceCountryCode(fallback: 'TR')),
       );
       expect(defaults.playerCallsign, equals('ACE'));
+      expect(defaults.avatarId, equals('falcon'));
+      expect(defaults.bestSector, equals(1));
 
       const custom = PlayerSettings(
         sfxEnabled: false,
@@ -185,6 +187,8 @@ void main() {
         dragSensitivity: 1.65,
         countryCode: 'DE',
         playerCallsign: 'KARTAL',
+        avatarId: 'captain',
+        bestSector: 14,
       );
       await repository.saveSettings(custom);
 

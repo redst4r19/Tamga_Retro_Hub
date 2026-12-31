@@ -3,11 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/audio/sound_manager.dart';
 import '../../core/models/country_catalog.dart';
+import '../../core/models/pilot_profile.dart';
 import '../../core/models/score_entry.dart';
 import '../../core/network/leaderboard_api.dart';
 import '../../core/storage/local_score_repository.dart';
 import '../../core/theme/retro_theme.dart';
 import '../game_registry.dart';
+import '../widgets/pilot_avatar.dart';
 
 /// Multi-scope leaderboard screen supporting **Yerel (Local)**, **Ülke
 /// (National)**, and **Dünya (Global)** rankings with Oracle Cloud JWT +
@@ -727,7 +729,9 @@ class _ScoreRankTile extends StatelessWidget {
       child: Row(
         children: <Widget>[
           _RankMedalBadge(rank: rank, color: medalColor, isTopThree: isTopThree),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
+          PilotAvatarWidget(avatarId: entry.avatarId, size: 36),
+          const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -770,6 +774,10 @@ class _ScoreRankTile extends StatelessWidget {
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
+                    PilotRankBadge(
+                      rank: rankForSector(entry.sector),
+                      compact: true,
+                    ),
                     Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 6,
