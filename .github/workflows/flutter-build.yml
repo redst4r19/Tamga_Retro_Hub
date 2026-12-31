@@ -89,9 +89,18 @@ jobs:
       - name: Run Flutter test suite
         shell: bash
         run: |
-          set -euo pipefail
+          set -o pipefail
+          mkdir -p diagnostics
           if [ -d test ] && find test -type f -name '*_test.dart' | grep -q .; then
-            flutter test
+            if ! flutter test --reporter expanded 2>&1 | tee diagnostics/flutter-test.log; then
+              SUMMARY=$(grep -E '\[E\]|Expected:|Actual:|EXCEPTION|Failed assertion|Some tests failed' diagnostics/flutter-test.log | tail -n 20 || true)
+              if [ -z "$SUMMARY" ]; then
+                SUMMARY=$(tail -n 20 diagnostics/flutter-test.log)
+              fi
+              ESCAPED=$(printf '%s' "$SUMMARY" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')
+              echo "::error title=Flutter tests failed::${ESCAPED}"
+              exit 1
+            fi
           else
             echo "No Flutter tests found. Skipping."
           fi

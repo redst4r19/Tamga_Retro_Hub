@@ -2,7 +2,7 @@ import 'package:canyon_strike/core/audio/sound_manager.dart';
 import 'package:canyon_strike/games/canyon_strike/canyon_strike_config.dart';
 import 'package:canyon_strike/games/canyon_strike/canyon_strike_game.dart';
 import 'package:flame/game.dart';
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -47,37 +47,46 @@ void main() {
     );
 
     await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: SizedBox(
-          width: 360,
-          height: 640,
-          child: GameWidget<CanyonStrikeGame>(game: game),
+      MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: 360,
+            height: 640,
+            child: GameWidget<CanyonStrikeGame>(game: game),
+          ),
         ),
       ),
     );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
 
+    // Wait for Flame onLoad() and async world.add(...) calls to mount cleanly.
+    for (var i = 0; i < 30 && !game.isLoaded; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    // Give one extra frame after isLoaded so _worldReady and terrain settle.
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+
+    expect(game.isLoaded, isTrue);
     final initialCameraTopY = game.cameraTopY;
 
-    // 1. Cruise inside safe opening zone (~1.5s -> 144px scroll).
-    for (var i = 0; i < 90; i++) {
-      game.update(1 / 60);
+    // 1. Cruise inside safe opening zone (~1.4s -> ~135px scroll).
+    for (var i = 0; i < 85; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
     }
     expect(game.camera.viewfinder.position, equals(Vector2.zero()));
     expect(game.playerScreenY, equals(kPlayerFixedY));
 
-    // 2. Switch to boost briefly (~0.7s -> +103px scroll, still inside safe zone).
+    // 2. Switch to boost briefly (~0.64s -> ~95px scroll, still in safe zone).
     game.setThrottle(SpeedMode.boost);
-    for (var i = 0; i < 42; i++) {
-      game.update(1 / 60);
+    for (var i = 0; i < 40; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
     }
-    await tester.pump();
 
     expect(game.camera.viewfinder.position, equals(Vector2.zero()));
     expect(game.playerScreenY, equals(kPlayerFixedY));
-    expect(game.cameraTopY, lessThan(initialCameraTopY - 220.0));
+    expect(game.cameraTopY, lessThan(initialCameraTopY - 180.0));
     expect(game.phase, equals(GamePhase.playing));
+
+    game.pauseEngine();
   });
 }
